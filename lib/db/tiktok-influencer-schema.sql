@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS tiktok_influencer (
 
   INDEX idx_platform_region (platform, region),
   INDEX idx_username (username),
+  INDEX idx_display_name (display_name(64)),
   INDEX idx_followers (follower_count DESC),
   INDEX idx_updated_at (updated_at DESC)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='TikTok Influencer 全局缓存表';
