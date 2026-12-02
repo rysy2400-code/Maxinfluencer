@@ -16,6 +16,7 @@ import path from "path";
 import { fileURLToPath } from "url";
 import { queryTikTok } from "../lib/db/mysql-tiktok.js";
 import { listRecentMessages } from "../lib/email/enterprise-mail-client.js";
+import { REPLY_HANDOFF_MAILBOX } from "../lib/email/influencer-thread-mail.js";
 import {
   accountHasImapConfig,
   accountMatchesTemporaryOutboundPool,
@@ -28,6 +29,7 @@ import { listInboundAttachmentsByEmailEventId } from "../lib/db/influencer-inbou
 import { buildTraceIdFromInboundMessageId } from "../lib/utils/timeline-ids.js";
 import {
   enqueueUnattributedEmail,
+  cleanMessageId,
   isBounceEmail,
   resolveInfluencerIdForInboundEmail,
 } from "../lib/influencer/inbound-email-attribution.js";
@@ -218,8 +220,18 @@ async function pollOnce() {
         continue;
       }
 
-      let influencerId = await resolveInfluencerIdByEmail(msg.from);
-      if (!influencerId) {
+      const sharedInbox = String(msg.to || "").trim().toLowerCase() === REPLY_HANDOFF_MAILBOX;
+      const parentId = cleanMessageId(msg.inReplyTo);
+      const [brandParent] = sharedInbox && parentId
+        ? await queryTikTok(
+          `SELECT 1 FROM tiktok_influencer_conversation_messages
+            WHERE message_id IN (?, ?) AND to_email = ?
+              AND source_type = 'brand_inquiry_clarification' LIMIT 1`,
+          [parentId, `<${parentId}>`, fromNormalized]
+        )
+        : [];
+      let influencerId = brandParent ? null : await resolveInfluencerIdByEmail(msg.from);
+      if (!influencerId && !brandParent) {
         const deep = await resolveInfluencerIdForInboundEmail({
           fromEmail: msg.from,
           inReplyTo: msg.inReplyTo,
@@ -231,8 +243,9 @@ async function pollOnce() {
 
       // 归属失败：退信直接跳过；真实邮件进“待确认队列”，不进入 LLM 处理
       const bounce = isBounceEmail(msg.from, msg.subject);
-      const eventStatus = influencerId ? "pending" : "skipped";
-      const eventError = influencerId
+      const checkBrandInquiry = sharedInbox && !influencerId && !bounce && !parentId;
+      const eventStatus = influencerId || checkBrandInquiry ? "pending" : "skipped";
+      const eventError = influencerId || checkBrandInquiry
         ? null
         : bounce
           ? "bounce_email"
@@ -301,7 +314,7 @@ async function pollOnce() {
             subject: msg.subject,
             inReplyTo: msg.inReplyTo,
             bodyExcerpt: cleanedBody,
-            reason: "unresolved_at_poll",
+            reason: brandParent ? "brand_inquiry_reply" : "unresolved_at_poll",
           });
         }
 
