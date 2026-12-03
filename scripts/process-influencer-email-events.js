@@ -302,23 +302,34 @@ async function reclaimStaleProcessingEvents(staleMinutes = 15) {
   }
 }
 
-async function fetchPendingEvents(limit = 10) {
-  const n = Math.min(50, Math.max(1, Number(limit) || 10));
+const MAX_PARALLEL_EMAIL_GROUPS = 100;
+
+async function fetchPendingEvents(limit = 10, activeGroups = []) {
+  const n = Math.min(MAX_PARALLEL_EMAIL_GROUPS, Math.max(1, Math.floor(Number(limit)) || 10));
+  const groupKey = "COALESCE(NULLIF(influencer_id, ''), LOWER(from_email))";
+  const excluded = activeGroups.length ? `AND ${groupKey} NOT IN (?)` : "";
   const rows = await queryTikTok(
     `
-    SELECT *
-    FROM tiktok_influencer_email_events
-    WHERE status = 'pending'
+    WITH ranked AS (
+      SELECT id, created_at,
+             ROW_NUMBER() OVER (PARTITION BY ${groupKey} ORDER BY created_at, id) AS group_position
+      FROM tiktok_influencer_email_events
+      WHERE status = 'pending'
+      ${excluded}
       AND (influencer_id IS NOT NULL OR to_email = ?)
       AND (created_at <= DATE_SUB(NOW(), INTERVAL 60 SECOND) OR EXISTS (
         SELECT 1 FROM tiktok_influencer_conversation_messages AS message
         WHERE message.message_id = tiktok_influencer_email_events.message_id
           AND message.event_type = 'email_inbound'
       ))
-    ORDER BY created_at ASC, id ASC
+    )
+    SELECT event.*
+    FROM ranked JOIN tiktok_influencer_email_events AS event ON event.id = ranked.id
+    WHERE ranked.group_position = 1
+    ORDER BY ranked.created_at, ranked.id
     LIMIT ${n}
   `,
-    [REPLY_HANDOFF_MAILBOX]
+    activeGroups.length ? [activeGroups, REPLY_HANDOFF_MAILBOX] : [REPLY_HANDOFF_MAILBOX]
   );
   return rows || [];
 }
@@ -2122,6 +2133,22 @@ ${CONTENT_BRIEF_PRE_APPROVAL_PROMPT_RULES}
   }
 }
 
+async function consumeEmailEvent(event) {
+  const watchdog = WATCH_QUEUE ? setTimeout(() => process.exit(124), MAX_RUNTIME_MS) : null;
+  try {
+    await processEvent(event);
+  } catch (err) {
+    console.error("[ProcessInfluencerEmailEvents] 事件处理失败:", err);
+    try {
+      await requeueOrFailEmailEvent(event, `未捕获错误: ${err?.message || err}`);
+    } catch (retryErr) {
+      console.error("[ProcessInfluencerEmailEvents] 无法重新入队:", retryErr);
+    }
+  } finally {
+    if (watchdog) clearTimeout(watchdog);
+  }
+}
+
 async function main() {
   if (DRY_RUN) {
     const target = REPLAY_EVENT_ID
@@ -2145,46 +2172,31 @@ async function main() {
     return;
   }
 
+  if (!WATCH_QUEUE) {
+    await reclaimStaleProcessingEvents(Number(process.env.PROCESS_EMAIL_EVENTS_RECLAIM_MINUTES || 15) || 15);
+    for (const event of await fetchPendingEvents()) await consumeEmailEvent(event);
+    return;
+  }
+
   let reclaimAt = 0;
-  do {
+  const active = new Map();
+  while (true) {
     if (Date.now() >= reclaimAt) {
-      await reclaimStaleProcessingEvents(
-        Number(process.env.PROCESS_EMAIL_EVENTS_RECLAIM_MINUTES || 15) || 15
-      );
+      await reclaimStaleProcessingEvents(Number(process.env.PROCESS_EMAIL_EVENTS_RECLAIM_MINUTES || 15) || 15);
       reclaimAt = Date.now() + 60_000;
     }
-    const events = await fetchPendingEvents(10);
-    if (!events.length) {
-      if (WATCH_QUEUE) await delay(2_000);
-      continue;
-    }
-
-    const groups = new Map();
-    for (const event of events) {
-      const key = event.influencer_id || event.from_email;
-      if (!groups.has(key)) groups.set(key, []);
-      groups.get(key).push(event);
-    }
-    const remaining = [...groups.values()];
-    const consume = async () => {
-      while (remaining.length) {
-        for (const event of remaining.shift()) {
-          const watchdog = WATCH_QUEUE ? setTimeout(() => process.exit(124), MAX_RUNTIME_MS) : null;
-          try {
-            await processEvent(event);
-          } catch (err) {
-            console.error("[ProcessInfluencerEmailEvents] 事件处理失败:", err);
-            await requeueOrFailEmailEvent(event, `未捕获错误: ${err?.message || err}`);
-            break;
-          } finally {
-            if (watchdog) clearTimeout(watchdog);
-          }
-        }
+    if (active.size < MAX_PARALLEL_EMAIL_GROUPS) {
+      const events = await fetchPendingEvents(MAX_PARALLEL_EMAIL_GROUPS - active.size, [...active.keys()]);
+      for (const event of events) {
+        const key = event.influencer_id || String(event.from_email).toLowerCase();
+        if (active.has(key)) continue;
+        const work = consumeEmailEvent(event).finally(() => active.delete(key));
+        active.set(key, work);
       }
-    };
-    if (WATCH_QUEUE) await Promise.all(Array.from({ length: 3 }, consume));
-    else await consume();
-  } while (WATCH_QUEUE);
+    }
+    if (active.size === MAX_PARALLEL_EMAIL_GROUPS) await Promise.race(active.values());
+    else await delay(2_000);
+  }
 }
 
 main()
