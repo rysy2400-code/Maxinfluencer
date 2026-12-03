@@ -340,6 +340,12 @@ async function applyExecutionUpdateSuggested(eventRow, payload) {
     throw new Error(`匹配到多条执行行：${campaignId} / ${influencerId}`);
   }
   const cur = execRows[0];
+  // Merging model output can modify the decoded JSON objects in memory.
+  const expected = {
+    lastEvent: jsonSnapshot(cur.last_event),
+    quoteNegotiation: jsonSnapshot(cur.quote_negotiation),
+    shippingInfo: jsonSnapshot(cur.shipping_info),
+  };
   const currentStage = cur.stage || "pending_quote";
   const currentLastEvent = parseJsonOrObject(cur.last_event) || {};
   if (String(currentLastEvent.campaignAgentDecision?.sourceEventId) === String(eventRow.id)) {
@@ -831,9 +837,9 @@ async function applyExecutionUpdateSuggested(eventRow, payload) {
       cur.commission_percent,
       cur.currency,
       cur.quote_origin,
-      jsonSnapshot(cur.last_event),
-      jsonSnapshot(cur.quote_negotiation),
-      jsonSnapshot(cur.shipping_info),
+      expected.lastEvent,
+      expected.quoteNegotiation,
+      expected.shippingInfo,
     ]
   );
   if (writeResult.affectedRows !== 1) {
@@ -1124,7 +1130,7 @@ async function requeueFailedQuoteEvent(id) {
      SET failed.status = 'pending', failed.error_message = NULL
      WHERE failed.id = ? AND failed.status = 'failed'
        AND failed.event_type = 'execution_update_suggested'
-       AND failed.error_message LIKE '%Lock wait timeout%'
+       AND (failed.error_message LIKE '%Lock wait timeout%' OR failed.error_message LIKE '执行行已变更：%')
        AND JSON_UNQUOTE(JSON_EXTRACT(failed.payload, '$.newStage')) = 'quote_submitted'
        AND execution.stage = 'pending_quote'
        AND newer.id IS NULL`,
