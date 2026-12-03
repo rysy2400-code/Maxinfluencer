@@ -431,8 +431,11 @@ async function pollOnce(allAccounts, sharedAccount, connectedClient, minUid, onS
 }
 
 async function watchSharedInbox() {
+  let nextUid = null;
+  let mailboxVersion;
   while (true) {
     let client;
+    let retryDelay = 2_000;
     try {
       const accounts = await getAllOpContacts();
       const account = accounts.find((row) => getOpContactEmail(row)?.toLowerCase() === REPLY_HANDOFF_MAILBOX);
@@ -448,19 +451,26 @@ async function watchSharedInbox() {
       client.on("close", notify);
       await client.connect();
       await client.mailboxOpen("INBOX");
-      const interval = client.capabilities.has("IDLE") ? 60_000 : 5_000;
-      let nextUid = null;
+      const supportsIdle = client.capabilities.has("IDLE");
       const initialUid = client.mailbox.uidNext;
-      const mailboxVersion = client.mailbox.uidValidity;
+      if (mailboxVersion !== client.mailbox.uidValidity) {
+        mailboxVersion = client.mailbox.uidValidity;
+        nextUid = null;
+      }
       while (client.usable) {
         if (client.mailbox.uidValidity !== mailboxVersion) break;
         changed = false;
         let scannedUid = 0;
         await pollOnce(accounts, account, client, nextUid, (uid) => { scannedUid = uid; });
         nextUid = Math.max(nextUid || initialUid || 1, scannedUid + 1);
+        if (!supportsIdle) {
+          // Some servers only expose new messages after a fresh SELECT.
+          retryDelay = 5_000;
+          break;
+        }
         if (!changed && client.usable) {
           await new Promise((resolve) => {
-            const timer = setTimeout(() => wake(), interval);
+            const timer = setTimeout(() => wake(), 60_000);
             wake = () => {
               clearTimeout(timer);
               wake = null;
@@ -474,7 +484,7 @@ async function watchSharedInbox() {
     } finally {
       client?.close();
     }
-    await delay(2_000);
+    await delay(retryDelay);
   }
 }
 
