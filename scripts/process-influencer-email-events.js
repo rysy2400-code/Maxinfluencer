@@ -36,7 +36,8 @@ import {
   updateInfluencerBusinessProfile,
 } from "../lib/db/influencer-dao.js";
 import {
-  hasCoreBusinessProfile,
+  BUSINESS_PROFILE_TEMPLATE,
+  isBusinessMailboxProfileReady,
   isExplicitDoNotContact,
   updateBusinessProfileFromReply,
 } from "../lib/influencer/business-profile.js";
@@ -61,7 +62,6 @@ import { normalizeLanguageCode } from "../lib/influencer/infer-bio-language.js";
 import {
   isCompleteShippingInfo,
   normalizeShippingInfo,
-  resolveReusableShippingInfo,
   upsertInfluencerShippingInfo,
 } from "../lib/execution/shipping-info.js";
 import {
@@ -694,6 +694,7 @@ async function handleOutboundEmails(decision, event, executions) {
       ? ctx.subjectForSend
       : (email.subject && String(email.subject).trim()) || ctx.subjectForSend;
     const body = email.body || email.bodyText || "";
+    if (!String(body).trim()) continue;
     const inboundMessageId = email.inReplyTo || event.message_id || null;
     const traceId = buildTraceIdFromInboundMessageId(inboundMessageId);
 
@@ -1046,8 +1047,11 @@ async function applyDecision(decision, event, executions) {
       upd.shippingInfo && typeof upd.shippingInfo === "object"
         ? normalizeShippingInfo(upd.shippingInfo)
         : null;
+    if (exec.stage !== "pending_shipping_address" || !exec.lastEvent?.quoteApprovedAt) {
+      shippingInfo = null;
+    }
     const shippingComplete = isCompleteShippingInfo(shippingInfo);
-    if (shippingInfo && shippingComplete) {
+    if (shippingComplete) {
       await upsertInfluencerShippingInfo({
         influencerId: exec.platformInfluencerId || exec.influencerId,
         shippingInfo,
@@ -1116,7 +1120,7 @@ async function applyDecision(decision, event, executions) {
       type: upd.type || "execution_update_suggested",
       campaignId,
       influencerId: exec.influencerId,
-      newStage,
+      newStage: newStage === "pending_sample" && !shippingComplete ? exec.stage : newStage,
       note: note || "",
       flatFeeUSD: flatFee,
       commissionPercent,
@@ -1391,65 +1395,74 @@ async function loadBusinessProfileMailSteps(influencerId, eventId) {
   if (!influencerId) return [];
   const rows = await queryTikTok(
     `SELECT JSON_UNQUOTE(JSON_EXTRACT(payload, '$.businessProfileMailStep')) AS step,
-            JSON_UNQUOTE(JSON_EXTRACT(payload, '$.status')) AS deliveryStatus
+            JSON_UNQUOTE(JSON_EXTRACT(payload, '$.status')) AS deliveryStatus,
+            JSON_UNQUOTE(JSON_EXTRACT(payload, '$.businessMailboxResponse')) AS mailboxResponse,
+            JSON_UNQUOTE(JSON_EXTRACT(payload, '$.businessMailboxDeclineReason')) AS declineReason
        FROM tiktok_influencer_conversation_messages
-      WHERE influencer_id = ? AND direction = 'bin' AND channel = 'email'
-        AND JSON_EXTRACT(payload, '$.businessProfileMailStep') IS NOT NULL
+      WHERE influencer_id = ? AND channel = 'email'
+        AND ((direction = 'influencer' AND event_type = 'email_inbound'
+              AND (JSON_EXTRACT(payload, '$.businessMailboxResponse') IS NOT NULL
+                OR JSON_EXTRACT(payload, '$.businessMailboxDeclineReason') IS NOT NULL))
+          OR (direction = 'bin' AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.businessProfileMailStep')) IN ('profile_questions', 'mailbox_invite', 'decline_feedback')
         AND ((event_type = 'email_outbound' AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.status')) = 'succeeded')
           OR (event_type = 'draft_outbound' AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.status')) = 'approved_sent')
           OR (event_type = 'draft_outbound' AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.status')) = 'drafted'
-              AND (source_event_id IS NULL OR source_event_id <> ?)))`,
+              AND (source_event_id IS NULL OR source_event_id <> ?)))))
+      ORDER BY event_time DESC, id DESC`,
     [influencerId, eventId]
   );
   return rows;
 }
 
 async function applyBusinessProfileMailStep({ decision, event, influencerId, steps, markdown, profile }) {
-  const followup = decision.businessProfileFollowup;
-  if (!followup || !influencerId || isLikelyAutoReply(event.subject, event.body_text) ||
-      isBodyEffectivelyEmpty(event.body_text)) return;
-
+  const followup = decision.businessProfileFollowup || {};
   const hasStep = (step) => steps.some((entry) => entry.step === step);
   const inviteSent = steps.some((entry) =>
     entry.step === "mailbox_invite" && entry.deliveryStatus !== "drafted"
   );
-  const reason = typeof followup.declineReason === "string" ? followup.declineReason.trim() : "";
-  if (inviteSent && followup.explicitDecline === true && reason && event.body_text.includes(reason)) {
+  const candidateReason = typeof followup.declineReason === "string" ? followup.declineReason.trim() : "";
+  const reason = candidateReason && String(event.body_text || "").includes(candidateReason) ? candidateReason : null;
+  const mailboxResponse = followup.accepted === true ? "accepted"
+    : followup.explicitDecline === true ? "declined" : null;
+  if (influencerId && inviteSent && mailboxResponse && !isLikelyAutoReply(event.subject, event.body_text)) {
     await queryTikTok(
       `UPDATE tiktok_influencer_conversation_messages
-          SET payload = JSON_SET(COALESCE(payload, JSON_OBJECT()), '$.businessMailboxDeclineReason', ?)
+          SET payload = JSON_SET(COALESCE(payload, JSON_OBJECT()),
+              '$.businessMailboxResponse', ?, '$.businessMailboxDeclineReason', ?)
         WHERE influencer_id = ? AND source_event_table = 'tiktok_influencer_email_events'
           AND source_event_id = ? AND event_type = 'email_inbound'`,
-      [reason, influencerId, event.id]
+      [mailboxResponse, mailboxResponse === "declined" ? reason : null, influencerId, event.id]
     );
   }
 
-  const step = followup.step;
-  const text = typeof followup.text === "string" ? followup.text.trim() : "";
-  if (!text || hasStep(step) || decision.systemQuoteResponses?.length) return;
-  const ready = hasCoreBusinessProfile(profile?.saved ? profile.profileMarkdown : markdown);
-  if (step === "profile_questions") {
-    if (ready || hasStep("mailbox_invite")) return;
-  } else if (step === "mailbox_invite") {
-    if (!ready || !text.includes(REPLY_HANDOFF_MAILBOX)) return;
-  } else if (step === "decline_feedback") {
-    if (!inviteSent || followup.explicitDecline !== true || reason) return;
-  } else {
-    return;
-  }
-
-  const emails = Array.isArray(decision.outboundEmails) ? decision.outboundEmails : [];
-  const existing = emails.find((email) =>
-    email && (email.body || email.bodyText) &&
-    (!email.to || String(email.to).trim().toLowerCase() === String(event.from_email).trim().toLowerCase())
-  );
-  if (existing) {
-    existing.body = `${String(existing.body || existing.bodyText).trim()}\n\n${text}`;
-    existing.businessProfileMailStep = step;
-  } else {
-    emails.push({ body: text, businessProfileMailStep: step });
-  }
-  decision.outboundEmails = emails;
+  const allowed = {
+    profile_questions: !hasStep("profile_questions"),
+    mailbox_invite: !hasStep("mailbox_invite") &&
+      isBusinessMailboxProfileReady(profile?.saved ? profile.profileMarkdown : markdown),
+    decline_feedback: inviteSent && followup.explicitDecline === true &&
+      !candidateReason && !hasStep("decline_feedback") && !steps.some((entry) => entry.declineReason),
+  };
+  if (!Array.isArray(decision.outboundEmails)) return;
+  const eligibleReply = influencerId && !isLikelyAutoReply(event.subject, event.body_text) &&
+    !isBodyEffectivelyEmpty(event.body_text) && !decision.systemQuoteResponses?.length;
+  const used = new Set();
+  decision.outboundEmails = decision.outboundEmails.flatMap((email) => {
+    if (!email) return [];
+    const step = email.businessProfileMailStep;
+    if (!step) return [email];
+    const to = String(email.to || event.from_email || "").trim().toLowerCase();
+    const from = String(event.from_email || "").trim().toLowerCase();
+    if (!eligibleReply || !from || to !== from || used.has(step)) return [];
+    used.add(step);
+    const body = String(email.body || email.bodyText || "");
+    const hasMailbox = body.toLowerCase().includes(REPLY_HANDOFF_MAILBOX);
+    if (Object.hasOwn(allowed, step) && allowed[step] && body.trim() &&
+        (step !== "mailbox_invite" || hasMailbox)) {
+      return [email];
+    }
+    const fallback = typeof email.fallbackBody === "string" ? email.fallbackBody.trim() : "";
+    return fallback ? [{ ...email, body: fallback, businessProfileMailStep: null }] : [];
+  });
 }
 
 async function processBrandInquiry(event) {
@@ -1557,19 +1570,15 @@ async function processEvent(event) {
     canonicalEventInfluencerId,
     20
   );
-  const reusableShippingInfo = canonicalEventInfluencerId
-    ? await resolveReusableShippingInfo(canonicalEventInfluencerId).catch((err) => {
-        console.warn(
-          "[ProcessInfluencerEmailEvents] 读取历史寄样信息失败:",
-          err?.message || err
-        );
-        return null;
-      })
-    : null;
-
   const influencerRow =
     canonicalEventInfluencerId &&
     (await getInfluencerById(canonicalEventInfluencerId).catch(() => null));
+  const samplingExecution = executions.some((execution) =>
+    execution.stage === "pending_shipping_address" && execution.lastEvent?.quoteApprovedAt
+  );
+  const reusableShippingInfo = samplingExecution && isCompleteShippingInfo(influencerRow?.shippingInfo)
+    ? influencerRow.shippingInfo
+    : null;
   const businessProfileMailSteps = influencerRow
     ? await loadBusinessProfileMailSteps(canonicalEventInfluencerId, event.id)
     : [];
@@ -1595,8 +1604,8 @@ async function processEvent(event) {
   // profileDelta 由下方决策 LLM 返回，applyMaintenanceFromDecision 负责落库。
   // 已知平台身份（如 YouTube @mixallin1）直接补进档案，避免把已有账号当成 Unknown 再问。
   const seededBusinessProfileMarkdown = seedKnownPlatformProfiles(
-    influencerRow?.businessProfileMarkdown || "",
-    platformIdentities
+    influencerRow?.businessProfileMarkdown || BUSINESS_PROFILE_TEMPLATE,
+    influencerRow ? [influencerRow, ...platformIdentities] : platformIdentities
   );
   const threadMailCtx = await resolveInfluencerThreadMailContext({
     influencerId: canonicalEventInfluencerId,
@@ -1620,6 +1629,8 @@ async function processEvent(event) {
     },
     activeExecutions: executions,
     reusableShippingInfo,
+    confirmedResidenceCountry: influencerRow?.residenceCountry || null,
+    hasSavedShippingInfo: isCompleteShippingInfo(influencerRow?.shippingInfo),
     conversationHistory,
     businessProfileMailSteps,
     existingBusinessProfileMarkdown:
@@ -1706,7 +1717,7 @@ ${influencerAgentBasePrompt}
   - activeExecutions：该红人在各个 campaign 下当前的执行状态；
   - threadInfo：规范化线程标题（canonicalThreadSubject）、根/父 Message-ID、以及建议的续信标题（suggestedSubjectForReply，通常为 Re: + 规范化标题）。
 - 你的目标是：在尊重红人体验的前提下，做出合理的业务决策，并通过结构化 JSON 告诉系统要做什么。
-- 先处理当前合作。首次集中收集和主页商务邮箱只写入 businessProfileFollowup.text，系统会在检查档案和发送记录后添加到回信。
+- 直接写完整回信：先回答当前合作，再按需自然补问资料或邀请，最后落款。每项只问一遍。按邮件标注 businessProfileMailStep，程序直接发送完整正文。
 - 本封若从红人处确认了常住国家（profileDelta.residenceRelation="self_residence"），系统会据此回写红人国家；后续邮件不要重复询问所在国家。
 
 输入 JSON 中包含：
@@ -1795,7 +1806,9 @@ ${influencerAgentBasePrompt}
         "influencerId": "7123...",         // 可选，默认使用当前事件的 influencerId
         "to": "influencer@example.com",    // 可选，默认发给当前邮件的 from
         "subject": "Re: xxx",              // 可选，如不确定可以留空，由系统统一使用线程标题
-        "body": "邮件正文（必须使用 outboundLanguage 指定的语言）",
+        "body": "完整邮件正文（使用 outboundLanguage 指定的语言）",
+        "businessProfileMailStep": "profile_questions|mailbox_invite|decline_feedback|null",
+        "fallbackBody": "带以上步骤时，另给完整普通业务回信作兜底，省去对应步骤；无需普通回复则填 null",
         "inReplyTo": "原邮件的 Message-ID（可选，如果不填则默认回复当前这封邮件）",
         "reason": "简要说明为什么要发这封邮件"
       }
@@ -1834,8 +1847,7 @@ ${influencerAgentBasePrompt}
     ],
     "outboundLanguage": "en",
     "businessProfileFollowup": {
-      "step": "profile_questions|mailbox_invite|decline_feedback|null",
-      "text": "对应步骤的一段可直接发给红人的文字，或 null",
+      "accepted": false,
       "explicitDecline": false,
       "declineReason": null
     },
@@ -1873,16 +1885,18 @@ ${influencerAgentBasePrompt}
 - residenceEvidenceQuote 必须逐字摘抄邮件里支撑该结论的原文句子（英文/原文语言）。没有原句就不要填 residenceCountry。
 - 明确排除：反问句与疑问句、your agency / your clients / our audience 之类的主体、货币（JPY/USD 等）、语言、时区、签名与人名公司名里的地名、引用历史里的国家。旅行中的临时位置不算常住地。
 - facts：新增或变更的报价、内容类别偏好/长期排除、通常交付周期、近期接单窗口等。明确无排除项、按项目判断都是真实答案。一次项目拒绝不等于长期排除。通常交付周期与近期接单窗口分开提取。遇到旧档案中明确的通常交付周期尚未归入 Typical turnaround 字段，也应标为待规范化事实。
-- questions：首次有效回复后的集中收集由 businessProfileFollowup 处理。之后仅在当前项目或新机会需要时补问实际缺项，在正常业务回复中自然提出。对照档案、本封来信和历史邮件。仅实际发出的邮件算问过，历史答过的信息应补录，不重复问。只问事实类问题，不问国家。
+- questions：首次有效回复后的集中收集由 businessProfileFollowup 处理。之后仅在当前项目或新机会需要时补问实际缺项，在正常业务回复中自然提出。对照档案、本封来信和历史邮件。仅实际发出的邮件算问过，历史答过的信息应补录，不重复问。只问未确认的事实；常住国家已有可信答案时直接复用。
 - hasProfileUpdate：facts 非空、存在历史明确答案待补录、或明确的旧事实需要规范化时为 true；纯寒暄、进度更新、仅追问缺项时为 false。
 - doNotContact / doNotContactReason：红人明确要求停止联系，或提及投诉、律师、举报时为 true 并简述原因；否则 false / null。
 
-【商务资料邮件与主页邮箱 · businessProfileFollowup】
-- 只在有实质内容的来信上执行；自动回复、致谢、仅确认收到、对方要求停止联系或没有合适沟通时机时，step 与 text 留空。使用红人本轮语言。
-- profile_questions：第一次有实质内容的回复，若该步骤尚未发送或等待审核，而且核心资料仍缺，一次补问所有尚未回答的相关资料：合作平台/账号、常见内容形式与起步价、偏好品类、长期排除品类（可以明确无）、通常交付周期、近期接单窗口。允许只回答方便的部分。历史已有实质往来且尚无集中询问记录时，可在合适的正常回信中做一次，省略历史已经问过或答过的项目。
-- mailbox_invite：只有红人已给出核心资料（至少一个平台账号、一项起步价及内容形式、偏好品类、排除品类或明确无/按项目判断、通常交付周期）才邀请。可结合本封新回复判断，近期档期不是前置条件。一人只邀请一次；已发过或草稿待审则不生成邀请。邀请红人自愿在主页挂 ${REPLY_HANDOFF_MAILBOX}；说明可以根据给出的偏好帮忙与品牌沟通并优先推荐适合的机会，报价和接单由红人确认。不要要求品牌发信时注明红人账号。不要要求 Gmail 授权，不要暗示独家或保证获得商单。
-- decline_feedback：仅在本邮件明确拒绝此前已发送的主页邮箱邀请时设 explicitDecline=true。若已说明理由，declineReason 填本封原文的最短完整理由，不再问；若没说理由、也没问过，最多礼貌问一次，说明完全可选。沉默、不确定、拒绝某个商单都不算拒绝主页邮箱。若红人表示不想继续聊该话题，直接结束。
-- 每封只输出一个步骤，核心资料已齐时优先邀请。独立文字只输出在 text，在 outboundEmails 中不要重复。若当前回信因商单状态需要保持静默，step 与 text 留空。
+【商务资料邮件与主页邮箱】
+- 结合本封来信、历史、已有档案和收发记录，预判本封更新后哪些资料会齐全。集中补问、邀请、问拒绝原因写在完整正文落款之前，各只出现一次。
+- profile_questions：首次实质回复后，一次补问未回答的核心资料：合作账号、至少一种内容形式及起步价、偏好品类、长期排除（可明确无/按项目判断）、通常交付周期、近期可接单窗口、常住国家。已有账号直接使用。YouTube 红人已知频道、账号或可确认频道归属的公开视频时，绝不重复问 YouTube 主页；可选问还有哪些平台接受合作。只问未知项，允许跳过。首次补问绝不索取收件人姓名、地址、电话或其他寄样信息。
+- 寄样信息属于商务资料，使用单独的主档 shippingInfo 字段。仅明确确认合作、进入实体商品寄样阶段后才询问。常住地使用 confirmedResidenceCountry，已有则不问。常住地、近期窗口都属于核心商务资料。
+- mailbox_invite：只有至少一个已确认的合作平台账号和至少一种有对应平台、形式、明确可复用起步价的报价才邀请。其他核心资料可以继续补充，不影响邀请资格。只有一次；尚未发送或待审核才可拟邀约。自愿在主页挂 ${REPLY_HANDOFF_MAILBOX}，说明协助和品牌沟通、优先推荐适合机会，报价与接单本人确认。无需让品牌在来信注明账号。不要保证商单，不要求 Gmail 授权。
+- 一封有邀请也需要补问时，标为 mailbox_invite，仍只写一封正文，避免把邀请和多项资料一起堆给红人。无邀请的首次集中补问标为 profile_questions。被拦截时 fallbackBody 只含普通业务与合适的资料补问，绝不含邀请。若没有普通事项可回，fallbackBody 留空。
+- 红人明确接受此前已发送的邀请时标 accepted=true；明确拒绝才标 explicitDecline=true，有理由就以最短完整原文记为 declineReason。仅对没有给原因的明确拒绝，且未问过、未要求结束话题时，最多加一句可选反馈并标 decline_feedback。沉默、不确定或拒绝具体商单均不算拒绝挂邮箱。
+- 自动回复、仅确认收到、已要求停止联系、无合适机会、商单状态要求静默时，不生成这些步骤。邮件语言跟随红人。
 
 - updates 会被写入 tiktok_advertiser_agent_event，由后台 worker 落库；**stage 变更受状态机约束**，越权变更会被拦截，但报价/寄样/草稿/视频链接等字段仍可能写入。
 - activeExecutions 中 stage=pending_creator_confirmation 时，只能在红人明确接受、拒绝或提出新价格后填写 systemQuoteResponses。不要同时为同一 campaign 填 updates。
@@ -1954,7 +1968,7 @@ ${influencerAgentBasePrompt}
   - **禁止**使用 confirmed / approved / let's proceed / move forward / start creating / start filming / shipping address 等暗示合作已定的表述；
   - **禁止**在此阶段填写 shippingInfo 或向红人索取寄样地址（寄样地址仅在品牌同意报价后、由系统 followup 另行处理）。
 - 当 lastEvent.quoteApprovedAt **不存在**时，无论 stage 为何，**禁止**在 outboundEmails 中确认合作、催促交稿/拍摄、或索取寄样信息。
-- 当 lastEvent.quoteApprovedAt 不存在但红人主动提供了寄样信息：可以在同一 campaign 的 updates 中填写 shippingInfo 用于系统记忆，但 newStage 仍必须遵守报价阶段规则（通常是 quote_submitted）；回复中不要确认合作已定。
+- 合作未确认或尚未进入寄样阶段时，红人即使主动给地址，也不填 shippingInfo，不索取补充信息。
 - 讨论素材草稿、提交 draftLink 的前提是 lastEvent.quoteApprovedAt 存在（pending_script / pending_video / pending_sample / script_review / video_review 均可收到草稿，见下方草稿阶段纪律）。
 ${CONTENT_BRIEF_PRE_APPROVAL_PROMPT_RULES}
 
@@ -2084,7 +2098,7 @@ ${CONTENT_BRIEF_PRE_APPROVAL_PROMPT_RULES}
       event,
       influencerId: influencerRow ? canonicalEventInfluencerId : null,
       steps: businessProfileMailSteps,
-      markdown: seededBusinessProfileMarkdown,
+      markdown: seedKnownPlatformProfiles(influencerRow?.businessProfileMarkdown, [influencerRow, ...platformIdentities].filter(Boolean)),
       profile: maintenance.profile,
     });
     await applySystemQuoteResponses(decision, event, executions);

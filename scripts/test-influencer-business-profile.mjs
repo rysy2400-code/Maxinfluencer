@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import { seedKnownPlatformProfiles } from "../lib/influencer/business-profile-platform-identity.js";
 import {
   BUSINESS_PROFILE_TEMPLATE,
-  hasCoreBusinessProfile,
+  isBusinessMailboxProfileReady,
   isExplicitDoNotContact,
   isWithinBusinessProfileWindow,
   roundSystemSuggestedPrice,
@@ -20,19 +21,21 @@ assert.equal(isWithinBusinessProfileWindow("2026-01-28T23:59:59.000Z", now), fal
 assert.equal(isExplicitDoNotContact("Please remove this address from your outreach list."), true);
 assert.equal(isExplicitDoNotContact("We cannot do this campaign, but keep us in mind."), false);
 
-const complete = BUSINESS_PROFILE_TEMPLATE
-  .replace("TikTok: Unknown", "TikTok: @creator")
-  .replace(
-    "## Preferred Categories\n\n- Unknown",
-    "| TikTok | Short video | 1 | 400 | USD 400 | Organic only | 2026-12-01 |\n\n## Preferred Categories\n\n- Technology"
-  )
-  .replace("## Excluded Categories\n\n- Unknown", "## Excluded Categories\n\n- None confirmed")
-  .replace("Typical turnaround: Unknown", "Typical turnaround: 5–7 working days after the brief");
-assert.equal(hasCoreBusinessProfile(BUSINESS_PROFILE_TEMPLATE), false);
-assert.equal(hasCoreBusinessProfile(complete), true);
-assert.equal(hasCoreBusinessProfile(complete.replace("None confirmed", "Case by case")), true);
-assert.equal(hasCoreBusinessProfile(complete.replace("None confirmed", "Unknown")), false);
-assert.equal(hasCoreBusinessProfile(complete.replace("Typical turnaround: 5–7 working days after the brief", "Available in December")), false);
-assert.equal(hasCoreBusinessProfile(complete.replace("| 400 |", "| 0 |")), false);
+const quotedProfile = BUSINESS_PROFILE_TEMPLATE.replace(
+  "## Preferred Categories",
+  "| YouTube | 60–90s integration | 1 | 400 | USD 400 | Organic only | 2026-12-01 |\n\n## Preferred Categories"
+);
+const account = { platform: "youtube", username: "creator" };
+const ready = seedKnownPlatformProfiles(quotedProfile, [account]);
+assert.equal(isBusinessMailboxProfileReady(BUSINESS_PROFILE_TEMPLATE), false);
+assert.equal(isBusinessMailboxProfileReady(quotedProfile), false);
+assert.equal(isBusinessMailboxProfileReady(ready), true);
+assert.equal(isBusinessMailboxProfileReady(seedKnownPlatformProfiles(quotedProfile, [
+  { platform: "youtube", influencerId: "UCxCQZWhC14bY2_2sBjCdczw" },
+])), true);
+assert.equal(isBusinessMailboxProfileReady(ready.replace("| 400 |", "| 0 |")), false);
+assert.equal(isBusinessMailboxProfileReady(ready.replace("| YouTube |", "| Unknown |")), false);
+assert.equal(isBusinessMailboxProfileReady(ready.replace("| 60–90s integration |", "| Unknown |")), false);
+assert.equal(isBusinessMailboxProfileReady(ready.replace("YouTube: @creator", "YouTube: Not active")), false);
 
 console.log("Influencer business profile tests passed.");

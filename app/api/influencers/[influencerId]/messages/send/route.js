@@ -6,6 +6,8 @@ import { resolveInfluencerThreadMailContext } from "../../../../../../lib/email/
 import { sendMail } from "../../../../../../lib/email/enterprise-mail-client.js";
 import { logConversationMessage } from "../../../../../../lib/db/influencer-conversation-dao.js";
 import { markDraftOutboundSent } from "../../../../../../lib/db/influencer-draft-dao.js";
+import { isBusinessMailboxProfileReady } from "../../../../../../lib/influencer/business-profile.js";
+import { seedKnownPlatformProfiles } from "../../../../../../lib/influencer/business-profile-platform-identity.js";
 import {
   attachOutboundAttachmentsToConversationMessage,
   insertOutboundAttachment,
@@ -55,6 +57,33 @@ export async function POST(req, { params }) {
         { success: false, error: "缺少 text" },
         { status: 400 }
       );
+    }
+
+    if (draftEventId) {
+      const [draft] = await queryTikTok(
+        `SELECT JSON_UNQUOTE(JSON_EXTRACT(payload, '$.businessProfileMailStep')) AS step,
+                JSON_UNQUOTE(JSON_EXTRACT(payload, '$.status')) AS status
+           FROM tiktok_influencer_conversation_messages
+          WHERE id = ? AND influencer_id = ? AND event_type = 'draft_outbound'`,
+        [draftEventId, influencerId]
+      );
+      if (draft?.step === "mailbox_invite") {
+        const [sent] = await queryTikTok(
+          `SELECT id FROM tiktok_influencer_conversation_messages
+            WHERE influencer_id = ? AND direction = 'bin' AND channel = 'email'
+              AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.businessProfileMailStep')) = 'mailbox_invite'
+              AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.status')) IN ('succeeded', 'approved_sent')
+            LIMIT 1`,
+          [influencerId]
+        );
+        const profile = seedKnownPlatformProfiles(influencer.businessProfileMarkdown, [influencer]);
+        if (draft.status !== "drafted" || sent || !isBusinessMailboxProfileReady(profile)) {
+          return NextResponse.json(
+            { success: false, error: "挂邮箱邀请已发送，或红人的合作账号和起步价尚未齐全。" },
+            { status: 409 }
+          );
+        }
+      }
     }
 
     const toEmail = influencer.influencerEmail;
