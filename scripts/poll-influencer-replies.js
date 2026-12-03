@@ -125,7 +125,7 @@ function hasImapConfig(account) {
   return accountHasImapConfig(account);
 }
 
-async function pollOnce(allAccounts, sharedAccount, connectedClient, uidRange) {
+async function pollOnce(allAccounts, sharedAccount, connectedClient, minUid, onScannedUid) {
   const eligible = allAccounts.filter(
     (a) => accountMatchesTemporaryOutboundPool(a) && hasImapConfig(a) &&
       (!process.argv.includes("--exclude-shared") || getOpContactEmail(a)?.toLowerCase() !== REPLY_HANDOFF_MAILBOX)
@@ -174,7 +174,7 @@ async function pollOnce(allAccounts, sharedAccount, connectedClient, uidRange) {
 
     let messages = [];
     try {
-      messages = await listRecentMessages({ account, since, connectedClient, uidRange });
+      messages = await listRecentMessages({ account, since, connectedClient, minUid, onScannedUid });
     } catch (err) {
       if (connectedClient) throw err;
       console.error(
@@ -449,17 +449,15 @@ async function watchSharedInbox() {
       await client.connect();
       await client.mailboxOpen("INBOX");
       const interval = client.capabilities.has("IDLE") ? 60_000 : 5_000;
-      let nextUid;
-      let mailboxVersion;
+      let nextUid = null;
+      const initialUid = client.mailbox.uidNext;
+      const mailboxVersion = client.mailbox.uidValidity;
       while (client.usable) {
+        if (client.mailbox.uidValidity !== mailboxVersion) break;
         changed = false;
-        // Read UIDNEXT from the server so this also works without IDLE notifications.
-        const { uidNext, uidValidity } = await client.status("INBOX", { uidNext: true, uidValidity: true });
-        const hasCursor = nextUid != null && uidNext >= nextUid && uidValidity === mailboxVersion;
-        const uidRange = hasCursor ? (uidNext > nextUid ? `${nextUid}:${uidNext - 1}` : "") : undefined;
-        await pollOnce(accounts, account, client, uidRange);
-        nextUid = uidNext || undefined;
-        mailboxVersion = uidValidity;
+        let scannedUid = 0;
+        await pollOnce(accounts, account, client, nextUid, (uid) => { scannedUid = uid; });
+        nextUid = Math.max(nextUid || initialUid || 1, scannedUid + 1);
         if (!changed && client.usable) {
           await new Promise((resolve) => {
             const timer = setTimeout(() => wake(), interval);
