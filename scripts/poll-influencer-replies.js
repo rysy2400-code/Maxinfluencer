@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 /**
  * 轮询企业邮箱收件箱的脚本
  *
@@ -15,7 +16,7 @@ import dotenv from "dotenv";
 import path from "path";
 import { fileURLToPath } from "url";
 import { queryTikTok } from "../lib/db/mysql-tiktok.js";
-import { listRecentMessages } from "../lib/email/enterprise-mail-client.js";
+import { createInboundMailClient, listRecentMessages } from "../lib/email/enterprise-mail-client.js";
 import { REPLY_HANDOFF_MAILBOX } from "../lib/email/influencer-thread-mail.js";
 import {
   accountHasImapConfig,
@@ -44,7 +45,8 @@ dotenv.config({ path: path.join(projectRoot, ".env.local") });
 // 加墙钟上限，到点强制退出，让下一轮触发接管。
 const MAX_RUNTIME_MS =
   Number(process.env.POLL_INFLUENCER_REPLIES_MAX_RUNTIME_MS || 600000) || 600000;
-setTimeout(() => {
+const WATCH_SHARED = process.argv.includes("--watch-shared");
+if (!WATCH_SHARED) setTimeout(() => {
   console.error(
     `[PollInfluencerReplies] 运行超时（${Math.round(
       MAX_RUNTIME_MS / 1000
@@ -123,12 +125,12 @@ function hasImapConfig(account) {
   return accountHasImapConfig(account);
 }
 
-async function pollOnce() {
-  const allAccounts = await getAllOpContacts();
+async function pollOnce(allAccounts, sharedAccount, connectedClient, uidRange) {
   const eligible = allAccounts.filter(
-    (a) => accountMatchesTemporaryOutboundPool(a) && hasImapConfig(a)
+    (a) => accountMatchesTemporaryOutboundPool(a) && hasImapConfig(a) &&
+      (!process.argv.includes("--exclude-shared") || getOpContactEmail(a)?.toLowerCase() !== REPLY_HANDOFF_MAILBOX)
   );
-  if (!eligible.length) {
+  if (!sharedAccount && !eligible.length) {
     console.warn(
       "[PollInfluencerReplies] 动态池内无可用 IMAP 账号（检查 op_contacts 是否含 smtp/imap/auth_code），退出。"
     );
@@ -139,7 +141,7 @@ async function pollOnce() {
     eligible,
     { batchSize: IMAP_POLL_BATCH_SIZE }
   );
-  const accounts = batch;
+  const accounts = sharedAccount ? [sharedAccount] : batch;
 
   /**
    * 我方自有地址集合（op_contacts 全部邮箱）。
@@ -172,8 +174,9 @@ async function pollOnce() {
 
     let messages = [];
     try {
-      messages = await listRecentMessages({ account, since });
+      messages = await listRecentMessages({ account, since, connectedClient, uidRange });
     } catch (err) {
+      if (connectedClient) throw err;
       console.error(
         "[PollInfluencerReplies] 账号轮询失败，跳过继续下一个：",
         accountEmail,
@@ -417,6 +420,7 @@ async function pollOnce() {
           attachments: Array.isArray(msg.attachments) ? msg.attachments.length : 0,
         });
       } catch (err) {
+        if (connectedClient) throw err;
         console.error(
           "[PollInfluencerReplies] 写入 tiktok_influencer_email_events 失败：",
           err
@@ -426,7 +430,57 @@ async function pollOnce() {
   }
 }
 
-pollOnce()
+async function watchSharedInbox() {
+  while (true) {
+    let client;
+    try {
+      const accounts = await getAllOpContacts();
+      const account = accounts.find((row) => getOpContactEmail(row)?.toLowerCase() === REPLY_HANDOFF_MAILBOX);
+      client = account && createInboundMailClient(account);
+      if (!client) throw new Error("共享邮箱缺少 IMAP 配置");
+      let changed = false;
+      let wake;
+      const notify = () => {
+        changed = true;
+        wake?.();
+      };
+      client.on("exists", notify);
+      client.on("close", notify);
+      await client.connect();
+      await client.mailboxOpen("INBOX");
+      const interval = client.capabilities.has("IDLE") ? 60_000 : 5_000;
+      let nextUid;
+      let mailboxVersion;
+      while (client.usable) {
+        changed = false;
+        // Read UIDNEXT from the server so this also works without IDLE notifications.
+        const { uidNext, uidValidity } = await client.status("INBOX", { uidNext: true, uidValidity: true });
+        const hasCursor = nextUid != null && uidNext >= nextUid && uidValidity === mailboxVersion;
+        const uidRange = hasCursor ? (uidNext > nextUid ? `${nextUid}:${uidNext - 1}` : "") : undefined;
+        await pollOnce(accounts, account, client, uidRange);
+        nextUid = uidNext || undefined;
+        mailboxVersion = uidValidity;
+        if (!changed && client.usable) {
+          await new Promise((resolve) => {
+            const timer = setTimeout(() => wake(), interval);
+            wake = () => {
+              clearTimeout(timer);
+              wake = null;
+              resolve();
+            };
+          });
+        }
+      }
+    } catch (err) {
+      console.error("[PollInfluencerReplies] 共享邮箱连接中断:", err?.message || err);
+    } finally {
+      client?.close();
+    }
+    await delay(2_000);
+  }
+}
+
+(WATCH_SHARED ? watchSharedInbox() : getAllOpContacts().then((accounts) => pollOnce(accounts)))
   .then(() => {
     console.log("[PollInfluencerReplies] 本次轮询完成。");
     process.exit(0);

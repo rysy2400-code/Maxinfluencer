@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 /**
  * Worker：消费 tiktok_influencer_email_events 事件表，调用 LLM 做决策。
  *
@@ -261,7 +262,8 @@ dotenv.config({ path: path.join(projectRoot, ".env.local") });
 // 运行看门狗：计划任务 MultipleInstances=IgnoreNew，实例卡死会导致后续触发被忽略。
 const MAX_RUNTIME_MS =
   Number(process.env.PROCESS_EMAIL_EVENTS_MAX_RUNTIME_MS || 900000) || 900000;
-setTimeout(() => {
+const WATCH_QUEUE = process.argv.includes("--watch");
+if (!WATCH_QUEUE) setTimeout(() => {
   console.error(
     `[ProcessInfluencerEmailEvents] 运行超时（${Math.round(
       MAX_RUNTIME_MS / 1000
@@ -308,7 +310,12 @@ async function fetchPendingEvents(limit = 10) {
     FROM tiktok_influencer_email_events
     WHERE status = 'pending'
       AND (influencer_id IS NOT NULL OR to_email = ?)
-    ORDER BY created_at ASC
+      AND (created_at <= DATE_SUB(NOW(), INTERVAL 60 SECOND) OR EXISTS (
+        SELECT 1 FROM tiktok_influencer_conversation_messages AS message
+        WHERE message.message_id = tiktok_influencer_email_events.message_id
+          AND message.event_type = 'email_inbound'
+      ))
+    ORDER BY created_at ASC, id ASC
     LIMIT ${n}
   `,
     [REPLY_HANDOFF_MAILBOX]
@@ -1545,19 +1552,18 @@ Return only JSON: {"brandInquiry":boolean,"hasCreator":boolean,"hasCampaign":boo
 }
 
 async function processEvent(event) {
+  if (!DRY_RUN) {
+    const claim = await queryTikTok(
+      `UPDATE tiktok_influencer_email_events SET status = 'processing', error_message = NULL, updated_at = NOW()
+        WHERE id = ? AND status = 'pending' AND influencer_id <=> ?`,
+      [event.id, event.influencer_id]
+    );
+    if (!claim.affectedRows) return;
+  }
   if (!event.influencer_id) {
-    if (!DRY_RUN) {
-      const claim = await queryTikTok(
-        `UPDATE tiktok_influencer_email_events SET status = 'processing', updated_at = NOW()
-          WHERE id = ? AND status = 'pending' AND influencer_id IS NULL`,
-        [event.id]
-      );
-      if (!claim.affectedRows) return;
-    }
     await processBrandInquiry(event);
     return;
   }
-  if (!DRY_RUN) await markEventStatus(event.id, "processing", null);
 
   const executions = await fetchActiveExecutionsForInfluencer(
     event.influencer_id
@@ -2139,35 +2145,46 @@ async function main() {
     return;
   }
 
-  // 先回收被强杀/看门狗中断而卡在 processing 的事件，再取 pending
-  await reclaimStaleProcessingEvents(
-    Number(process.env.PROCESS_EMAIL_EVENTS_RECLAIM_MINUTES || 15) || 15
-  );
-
-  const events = await fetchPendingEvents(10);
-  if (!events.length) {
-    console.log("[ProcessInfluencerEmailEvents] 当前没有 pending 事件。");
-    return;
-  }
-
-  console.log(
-    `[ProcessInfluencerEmailEvents] 准备处理 ${events.length} 条 pending 事件。`
-  );
-
-  for (const ev of events) {
-    try {
-      await processEvent(ev);
-    } catch (err) {
-      console.error(
-        "[ProcessInfluencerEmailEvents] 处理事件时出现未捕获错误:",
-        err
+  let reclaimAt = 0;
+  do {
+    if (Date.now() >= reclaimAt) {
+      await reclaimStaleProcessingEvents(
+        Number(process.env.PROCESS_EMAIL_EVENTS_RECLAIM_MINUTES || 15) || 15
       );
-      await requeueOrFailEmailEvent(
-        ev,
-        `未捕获错误: ${err?.message || String(err)}`
-      );
+      reclaimAt = Date.now() + 60_000;
     }
-  }
+    const events = await fetchPendingEvents(10);
+    if (!events.length) {
+      if (WATCH_QUEUE) await delay(2_000);
+      continue;
+    }
+
+    const groups = new Map();
+    for (const event of events) {
+      const key = event.influencer_id || event.from_email;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(event);
+    }
+    const remaining = [...groups.values()];
+    const consume = async () => {
+      while (remaining.length) {
+        for (const event of remaining.shift()) {
+          const watchdog = WATCH_QUEUE ? setTimeout(() => process.exit(124), MAX_RUNTIME_MS) : null;
+          try {
+            await processEvent(event);
+          } catch (err) {
+            console.error("[ProcessInfluencerEmailEvents] 事件处理失败:", err);
+            await requeueOrFailEmailEvent(event, `未捕获错误: ${err?.message || err}`);
+            break;
+          } finally {
+            if (watchdog) clearTimeout(watchdog);
+          }
+        }
+      }
+    };
+    if (WATCH_QUEUE) await Promise.all(Array.from({ length: 3 }, consume));
+    else await consume();
+  } while (WATCH_QUEUE);
 }
 
 main()

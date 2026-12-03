@@ -62,14 +62,16 @@ function Register-MaxinNodeRepeatMinutes {
   $start = (Get-Date).AddMinutes(1).AddSeconds($OffsetSeconds)
   $trigger = New-ScheduledTaskTrigger -Once -At $start -RepetitionInterval (New-TimeSpan -Minutes $Minutes) -RepetitionDuration ([TimeSpan]::FromDays(3650))
   $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew
+  if ($ExtraArgs -in @("--watch", "--watch-shared")) { $settings.ExecutionTimeLimit = "PT0S" }
   Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Principal $taskPrincipal -Force | Out-Null
   Write-Host "[register-tasks] Registered: $taskName (every $Minutes min) -> $ScriptRelative"
 }
 
 Write-Host "[register-tasks] Root=$Root Node=$nodeExe"
 
-Register-MaxinNodeRepeatMinutes -Name "PollInfluencerReplies" -ScriptRelative "scripts\poll-influencer-replies.js" -Minutes 1 -OffsetSeconds 5
-Register-MaxinNodeRepeatMinutes -Name "ProcessInfluencerEmailEvents" -ScriptRelative "scripts\process-influencer-email-events.js" -Minutes 1 -OffsetSeconds 15
+Register-MaxinNodeRepeatMinutes -Name "PollInfluencerReplies" -ScriptRelative "scripts\poll-influencer-replies.js" -ExtraArgs "--exclude-shared" -Minutes 1 -OffsetSeconds 5
+Register-MaxinNodeRepeatMinutes -Name "WatchSharedInfluencerInbox" -ScriptRelative "scripts\poll-influencer-replies.js" -ExtraArgs "--watch-shared" -Minutes 1 -OffsetSeconds 10
+Register-MaxinNodeRepeatMinutes -Name "ProcessInfluencerEmailEvents" -ScriptRelative "scripts\process-influencer-email-events.js" -ExtraArgs "--watch" -Minutes 1 -OffsetSeconds 15
 # 旧版“全量消费”计划任务不再使用，避免与以下两个分流任务重复消费
 $legacyAgentTask = "Maxinfluencer-ProcessInfluencerAgentEvents"
 Unregister-ScheduledTask -TaskName $legacyAgentTask -Confirm:$false -ErrorAction SilentlyContinue
