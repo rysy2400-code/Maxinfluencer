@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 /**
  * Worker：消费 tiktok_advertiser_agent_event，作为 CampaignExecutionAgent 统一更新 campaign / execution 表。
  *
@@ -13,7 +14,7 @@
 import dotenv from "dotenv";
 import path from "path";
 import { fileURLToPath } from "url";
-import { queryTikTok } from "../lib/db/mysql-tiktok.js";
+import { queryTikTok, tiktokPool } from "../lib/db/mysql-tiktok.js";
 import {
   SQL_EXECUTION_CREATOR_MATCH,
   paramsExecutionCreatorMatch,
@@ -234,6 +235,50 @@ async function markCampaignAgentEventStatus(id, status, errorMessage = null) {
   );
 }
 
+function isRetryableExecutionWrite(error) {
+  return ["ER_LOCK_WAIT_TIMEOUT", "ER_LOCK_DEADLOCK", "EXECUTION_CHANGED"].includes(error?.code) ||
+    error?.errno === 1205 || error?.errno === 1213;
+}
+
+async function applyExecutionUpdateWithRetry(eventRow, payload) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await applyExecutionUpdateSuggested(eventRow, payload);
+    } catch (error) {
+      if (attempt >= 4 || !isRetryableExecutionWrite(error)) throw error;
+      await delay(attempt * 250 + Math.floor(Math.random() * 250));
+    }
+  }
+}
+
+function jsonSnapshot(value) {
+  if (value == null || typeof value === "string") return value ?? null;
+  return JSON.stringify(value);
+}
+
+async function writeExecutionRow(sql, params) {
+  const connection = await tiktokPool.getConnection();
+  let previousTimeout;
+  try {
+    const [[settings]] = await connection.query(
+      "SELECT @@SESSION.innodb_lock_wait_timeout AS lockWait"
+    );
+    previousTimeout = Number(settings.lockWait);
+    await connection.query("SET SESSION innodb_lock_wait_timeout = 5");
+    const [result] = await connection.execute(sql, params);
+    return result;
+  } finally {
+    try {
+      if (previousTimeout != null) {
+        await connection.query("SET SESSION innodb_lock_wait_timeout = ?", [previousTimeout]);
+      }
+      connection.release();
+    } catch {
+      connection.destroy();
+    }
+  }
+}
+
 async function applyExecutionUpdateSuggested(eventRow, payload) {
   const campaignId = payload.campaignId || eventRow.campaign_id;
   const influencerId = payload.influencerId || eventRow.influencer_id;
@@ -281,18 +326,25 @@ async function applyExecutionUpdateSuggested(eventRow, payload) {
 
   const execRows = await queryTikTok(
     `
-    SELECT stage, flat_fee, currency, commission_percent, quote_negotiation, quote_origin, last_event, shipping_info
+    SELECT id, stage, flat_fee, currency, commission_percent, quote_negotiation, quote_origin, last_event, shipping_info
     FROM tiktok_campaign_execution
     WHERE campaign_id = ? AND ${SQL_EXECUTION_CREATOR_MATCH}
+    LIMIT 2
   `,
     [campaignId, ...paramsExecutionCreatorMatch(influencerId)]
   );
   if (!execRows || !execRows[0]) {
     throw new Error(`未找到执行行：${campaignId} / ${influencerId}`);
   }
+  if (execRows.length > 1) {
+    throw new Error(`匹配到多条执行行：${campaignId} / ${influencerId}`);
+  }
   const cur = execRows[0];
   const currentStage = cur.stage || "pending_quote";
   const currentLastEvent = parseJsonOrObject(cur.last_event) || {};
+  if (String(currentLastEvent.campaignAgentDecision?.sourceEventId) === String(eventRow.id)) {
+    return;
+  }
   const incomingQuoteOptions = normalizeQuoteOptions(payload.quoteOptions, {
     sourceEventId: emailEvent.id || payload.sourceEventId || null,
     sourceMessageId:
@@ -738,7 +790,8 @@ async function applyExecutionUpdateSuggested(eventRow, payload) {
     { quoteNegotiation: negotiation, lastEvent: mergedLastEvent }
   );
 
-  await queryTikTok(
+  // Write the same execution row used to calculate the stage and quotation.
+  const writeResult = await writeExecutionRow(
     `
     UPDATE tiktok_campaign_execution
     SET stage = ?,
@@ -752,7 +805,12 @@ async function applyExecutionUpdateSuggested(eventRow, payload) {
         infl_event_seq = COALESCE(infl_event_seq, 0) + ?,
         infl_card_seq = COALESCE(infl_card_seq, 0) + ?,
         last_event = ?
-    WHERE campaign_id = ? AND ${SQL_EXECUTION_CREATOR_MATCH}
+    WHERE id = ? AND campaign_id = ?
+      AND stage = ? AND flat_fee <=> ? AND commission_percent <=> ?
+      AND currency <=> ? AND quote_origin <=> ?
+      AND last_event <=> CAST(? AS JSON)
+      AND quote_negotiation <=> CAST(? AS JSON)
+      AND shipping_info <=> CAST(? AS JSON)
   `,
     [
       effectiveStage,
@@ -766,10 +824,23 @@ async function applyExecutionUpdateSuggested(eventRow, payload) {
       entryDelta.eventDelta,
       entryDelta.cardDelta,
       JSON.stringify(mergedLastEvent),
+      cur.id,
       campaignId,
-      ...paramsExecutionCreatorMatch(influencerId),
+      cur.stage,
+      cur.flat_fee,
+      cur.commission_percent,
+      cur.currency,
+      cur.quote_origin,
+      jsonSnapshot(cur.last_event),
+      jsonSnapshot(cur.quote_negotiation),
+      jsonSnapshot(cur.shipping_info),
     ]
   );
+  if (writeResult.affectedRows !== 1) {
+    const error = new Error(`执行行已变更：${campaignId} / execution_id=${cur.id}`);
+    error.code = "EXECUTION_CHANGED";
+    throw error;
+  }
 }
 
 /**
@@ -951,7 +1022,11 @@ async function logCampaignUpdateTimelineEvent({
 }
 
 async function processCampaignAgentEvent(eventRow) {
-  await markCampaignAgentEventStatus(eventRow.id, "processing", null);
+  const claim = await queryTikTok(
+    "UPDATE tiktok_advertiser_agent_event SET status = 'processing', error_message = NULL WHERE id = ? AND status = 'pending'",
+    [eventRow.id]
+  );
+  if (!claim.affectedRows) return;
 
   const payload = parseJsonOrObject(eventRow.payload) || {};
   const type = eventRow.event_type || payload.type || "generic";
@@ -959,7 +1034,7 @@ async function processCampaignAgentEvent(eventRow) {
   // 当前版本只处理 InfluencerAgent 发来的「execution_update_suggested」类事件
   if (type === "execution_update_suggested") {
     try {
-      await applyExecutionUpdateSuggested(eventRow, payload);
+      await applyExecutionUpdateWithRetry(eventRow, payload);
       await markCampaignAgentEventStatus(eventRow.id, "succeeded", null);
       await logCampaignUpdateTimelineEvent({
         influencerId: payload.influencerId || eventRow.influencer_id,
@@ -1034,7 +1109,40 @@ async function processCampaignAgentEvent(eventRow) {
   );
 }
 
+async function requeueFailedQuoteEvent(id) {
+  const result = await queryTikTok(
+    `UPDATE tiktok_advertiser_agent_event AS failed
+     JOIN tiktok_campaign_execution AS execution
+       ON execution.campaign_id = failed.campaign_id
+      AND execution.influencer_id = failed.influencer_id
+     LEFT JOIN tiktok_advertiser_agent_event AS newer
+       ON newer.campaign_id = failed.campaign_id
+      AND newer.influencer_id = failed.influencer_id
+      AND newer.id > failed.id
+      AND newer.event_type = 'execution_update_suggested'
+      AND newer.status IN ('pending', 'processing', 'succeeded')
+     SET failed.status = 'pending', failed.error_message = NULL
+     WHERE failed.id = ? AND failed.status = 'failed'
+       AND failed.event_type = 'execution_update_suggested'
+       AND failed.error_message LIKE '%Lock wait timeout%'
+       AND JSON_UNQUOTE(JSON_EXTRACT(failed.payload, '$.newStage')) = 'quote_submitted'
+       AND execution.stage = 'pending_quote'
+       AND newer.id IS NULL`,
+    [id]
+  );
+  return result.affectedRows === 1;
+}
+
 async function main() {
+  const retry = process.argv.find((arg) => arg.startsWith("--retry-quote-lock-event="));
+  if (retry) {
+    const id = retry.slice("--retry-quote-lock-event=".length);
+    if (!/^[1-9]\d*$/.test(id) || !await requeueFailedQuoteEvent(id)) {
+      throw new Error("该报价事件无法安全重新入队");
+    }
+    console.log(`[ProcessCampaignAgentEvents] 已重新入队报价事件 ${id}`);
+    return;
+  }
   const events = await fetchPendingCampaignAgentEvents(20);
   if (!events.length) {
     console.log("[ProcessCampaignAgentEvents] 当前没有 pending 事件。");
