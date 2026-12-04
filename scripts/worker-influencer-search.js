@@ -436,6 +436,8 @@ function mergeSearchTaskMetrics(...items) {
     contactableCount: 0,
     skipCountryUnknownCount: 0,
     skipCountryMismatchCount: 0,
+    skipExistingCandidateCount: 0,
+    skipAboutEmailCount: 0,
     newRecommendedInsertCount: 0,
   };
   for (const item of items) {
@@ -631,6 +633,8 @@ async function claimOnePendingTaskForPlatform(platformSlug, platformWorkerId) {
           progress_contactable_count = 0,
           progress_skip_country_unknown_count = 0,
           progress_skip_country_mismatch_count = 0,
+          progress_skip_existing_candidate_count = 0,
+          progress_skip_about_email_count = 0,
           started_at = NOW(),
           attempt_count = attempt_count + 1,
           updated_at = NOW()
@@ -705,6 +709,8 @@ async function loadTaskWorkNoteMetrics(taskId) {
       contactableCount: 0,
       skipCountryUnknownCount: 0,
       skipCountryMismatchCount: 0,
+      skipExistingCandidateCount: 0,
+      skipAboutEmailCount: 0,
       newRecommendedInsertCount: 0,
     };
   }
@@ -818,6 +824,8 @@ async function processTask(task, platformSlug) {
           contactableCount: m?.contactableCount ?? null,
           skipCountryUnknownCount: m?.skipCountryUnknownCount ?? null,
           skipCountryMismatchCount: m?.skipCountryMismatchCount ?? null,
+          skipExistingCandidateCount: m?.skipExistingCandidateCount ?? null,
+          skipAboutEmailCount: m?.skipAboutEmailCount ?? null,
           status,
           error: error ? String(error).slice(0, 180) : null,
         },
@@ -1725,6 +1733,8 @@ async function main() {
             progress_contactable_count = 0,
             progress_skip_country_unknown_count = 0,
             progress_skip_country_mismatch_count = 0,
+            progress_skip_existing_candidate_count = 0,
+            progress_skip_about_email_count = 0,
             started_at = NOW(),
             attempt_count = attempt_count + 1,
             updated_at = NOW()

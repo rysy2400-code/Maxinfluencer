@@ -107,6 +107,8 @@ async function main() {
   if (await ensureColumn(taskTable, "progress_contactable_count", "progress_contactable_count INT NOT NULL DEFAULT 0 COMMENT '可联系（符合画像且有邮箱）'")) changed.push("task.progress_contactable_count");
   if (await ensureColumn(taskTable, "progress_skip_country_unknown_count", "progress_skip_country_unknown_count INT NOT NULL DEFAULT 0 COMMENT '因国家未知跳过分析'")) changed.push("task.progress_skip_country_unknown_count");
   if (await ensureColumn(taskTable, "progress_skip_country_mismatch_count", "progress_skip_country_mismatch_count INT NOT NULL DEFAULT 0 COMMENT '因国家不符合跳过分析'")) changed.push("task.progress_skip_country_mismatch_count");
+  if (await ensureColumn(taskTable, "progress_skip_about_email_count", "progress_skip_about_email_count INT NULL DEFAULT NULL COMMENT 'YouTube About 未识别到邮箱跳过分析'")) changed.push("task.progress_skip_about_email_count");
+  if (await ensureColumn(taskTable, "progress_skip_existing_candidate_count", "progress_skip_existing_candidate_count INT NULL DEFAULT NULL COMMENT '候选已存在跳过分析'")) changed.push("task.progress_skip_existing_candidate_count");
   if (
     await ensureColumn(
       taskTable,

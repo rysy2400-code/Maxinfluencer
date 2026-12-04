@@ -1,5 +1,6 @@
 "use client";
 
+import { isBinAdminAccount } from "../lib/auth/keyword-work-note-access.js";
 import React, {
   useState,
   useRef,
@@ -995,9 +996,13 @@ function formatKeywordWorkNoteResult(item) {
   const analyzed = workNoteMetric(item, "analyzedCount", "extractedCount");
   const recommended = workNoteMetric(item, "recommendedCount", "matchedCount");
   const contactable = workNoteMetric(item, "contactableCount");
-  const skipUnknown = workNoteMetric(item, "skipCountryUnknownCount") ?? 0;
+  const skipUnknown = item.platform === "youtube"
+    ? 0
+    : (workNoteMetric(item, "skipCountryUnknownCount") ?? 0);
   const skipMismatch = workNoteMetric(item, "skipCountryMismatchCount") ?? 0;
-  const skipTotal = skipUnknown + skipMismatch;
+  const skipExisting = workNoteMetric(item, "skipExistingCandidateCount") ?? 0;
+  const skipAboutEmail = workNoteMetric(item, "skipAboutEmailCount") ?? 0;
+  const skipTotal = skipUnknown + skipMismatch + skipExisting + skipAboutEmail;
 
   const hasCore =
     searchFound != null ||
@@ -1018,8 +1023,13 @@ function formatKeywordWorkNoteResult(item) {
   if (skipTotal > 0) {
     const skipParts = [`${skipTotal} 位红人跳过分析`];
     const detail = [];
+    if (skipExisting > 0) detail.push(`${skipExisting} 位因候选已存在`);
+    if (skipAboutEmail > 0) detail.push(`${skipAboutEmail} 位因 About 未识别到邮箱`);
     if (skipUnknown > 0) detail.push(`${skipUnknown} 位因国家未知`);
-    if (skipMismatch > 0) detail.push(`${skipMismatch} 位因国家不符合`);
+    if (skipMismatch > 0) {
+      const reason = item.platform === "youtube" ? "国家或 Bio 语言不符合" : "国家不符合";
+      detail.push(`${skipMismatch} 位因${reason}`);
+    }
     if (detail.length) skipParts.push(`其中 ${detail.join("、")}`);
     text = text ? `${text}。${skipParts.join("，")}` : skipParts.join("，");
   }
@@ -3887,6 +3897,7 @@ export default function HomePage() {
   const ignoreRenameBlurRef = useRef(false);
 
   const [authUser, setAuthUser] = useState(null); // { companyName, username, isAdmin, balance, isActingAs, realUser } | null
+  const showKeywordWorkNotes = isBinAdminAccount(authUser);
   const [authChecked, setAuthChecked] = useState(false);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [rechargeModalOpen, setRechargeModalOpen] = useState(false);
@@ -5486,6 +5497,7 @@ export default function HomePage() {
           scheduleThinkingFlush();
         } else if (data.type === "work_note_keyword_summary" && data.data) {
           if (
+            !showKeywordWorkNotes ||
             keywordWorkNotesSessionRef.current !== boundSessionId ||
             (boundCampaignId &&
               keywordWorkNotesCampaignRef.current !== boundCampaignId)
@@ -5571,7 +5583,7 @@ export default function HomePage() {
         workLiveEventSourceRef.current = null;
       }
     };
-  }, [isExecutionPhaseGlobal, currentSessionId, resolvedCampaignId]);
+  }, [isExecutionPhaseGlobal, currentSessionId, resolvedCampaignId, showKeywordWorkNotes]);
 
   // 执行阶段：工作实况数据独立存放，不写入聊天 messages，避免空 assistant 占位导致孤立头像
   useEffect(() => {
@@ -6211,7 +6223,7 @@ export default function HomePage() {
     const campaignId = resolvedCampaignId;
     const boundSessionId = currentSessionId;
 
-    if (!campaignId || !boundSessionId || !isExecutionPhaseGlobal) {
+    if (!showKeywordWorkNotes || !campaignId || !boundSessionId || !isExecutionPhaseGlobal) {
       keywordWorkNotesCampaignRef.current = null;
       setKeywordWorkNotes([]);
       return;
@@ -6255,7 +6267,7 @@ export default function HomePage() {
       cancelled = true;
       clearInterval(pollTimer);
     };
-  }, [resolvedCampaignId, currentSessionId, isExecutionPhaseGlobal]);
+  }, [resolvedCampaignId, currentSessionId, isExecutionPhaseGlobal, showKeywordWorkNotes]);
 
   /** 拉取侧栏未读汇总（每个 session 的聊天未读 + 红人未读红人数） */
   const refreshUnreadSummary = useCallback(async () => {
@@ -11019,7 +11031,7 @@ export default function HomePage() {
                   const reportTime = report?.reportTime || null;
                   const contentPreference = report?.contentPreference || null;
                   const includeMetrics = report?.includeMetrics || [];
-                  const workNoteItems = Array.isArray(keywordWorkNotes)
+                  const workNoteItems = showKeywordWorkNotes && Array.isArray(keywordWorkNotes)
                     ? keywordWorkNotes
                     : [];
 

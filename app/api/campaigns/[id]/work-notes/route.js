@@ -1,9 +1,13 @@
 import { NextResponse } from "next/server";
+import { getAuthenticatedAdvertiserUser } from "../../../../../lib/auth/advertiser-auth-http.js";
+import { canViewKeywordWorkNotes } from "../../../../../lib/auth/keyword-work-note-access.js";
 import { queryTikTok } from "../../../../../lib/db/mysql-tiktok.js";
 import {
   platformFromPayloadSlug,
   workNoteInfluencerLibraryLabel,
 } from "../../../../../lib/influencer/resolve-campaign-platforms.js";
+
+export const dynamic = "force-dynamic";
 
 function mapTaskStatusToNoteStatus(taskStatus) {
   if (taskStatus === "failed" || taskStatus === "cancelled") return "failed";
@@ -31,6 +35,11 @@ export async function GET(req, { params }) {
       );
     }
 
+    const auth = await getAuthenticatedAdvertiserUser(req);
+    if (!canViewKeywordWorkNotes(auth)) {
+      return NextResponse.json({ success: true, campaignId, notes: [] });
+    }
+
     const { searchParams } = new URL(req.url);
     const limitRaw = Number(searchParams.get("limit") || 50);
     const limit = Math.min(Math.max(Number.isFinite(limitRaw) ? limitRaw : 50, 1), 200);
@@ -52,8 +61,18 @@ export async function GET(req, { params }) {
         t.progress_analyzed_count AS analyzedCount,
         t.progress_recommended_count AS recommendedCount,
         t.progress_contactable_count AS contactableCount,
-        t.progress_skip_country_unknown_count AS skipCountryUnknownCount,
-        t.progress_skip_country_mismatch_count AS skipCountryMismatchCount
+        CASE
+          WHEN t.platform = 'youtube'
+            AND t.status = 'succeeded'
+            AND t.progress_skip_existing_candidate_count IS NULL
+            AND t.progress_skip_country_unknown_count = t.progress_search_found_count
+            AND t.progress_search_found_count > 0
+          THEN NULL
+          ELSE t.progress_skip_country_unknown_count
+        END AS skipCountryUnknownCount,
+        t.progress_skip_country_mismatch_count AS skipCountryMismatchCount,
+        t.progress_skip_existing_candidate_count AS skipExistingCandidateCount,
+        t.progress_skip_about_email_count AS skipAboutEmailCount
       FROM tiktok_influencer_search_task t
       WHERE t.campaign_id = ?
       ORDER BY COALESCE(t.started_at, t.created_at) DESC, t.id DESC
@@ -109,6 +128,8 @@ export async function GET(req, { params }) {
               r.skipcountrymismatchcount ??
               r.SKIP_COUNTRY_MISMATCH_COUNT
           ),
+          skipExistingCandidateCount: numOrNull(r.skipExistingCandidateCount),
+          skipAboutEmailCount: numOrNull(r.skipAboutEmailCount),
           status: mapTaskStatusToNoteStatus(taskStatusRaw),
         };
       })

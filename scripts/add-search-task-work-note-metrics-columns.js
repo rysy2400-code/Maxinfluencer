@@ -60,6 +60,8 @@ async function main() {
       "progress_skip_country_mismatch_count",
       "progress_skip_country_mismatch_count INT NOT NULL DEFAULT 0 COMMENT '因国家不符合跳过分析'",
     ],
+    ["progress_skip_existing_candidate_count", "progress_skip_existing_candidate_count INT NULL DEFAULT NULL COMMENT '候选已存在跳过分析'"],
+    ["progress_skip_about_email_count", "progress_skip_about_email_count INT NULL DEFAULT NULL COMMENT 'YouTube About 未识别到邮箱跳过分析'"],
   ];
 
   const changed = [];

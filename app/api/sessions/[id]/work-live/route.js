@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { subscribeWorkLive } from "../../../../../lib/realtime/work-live-bus.js";
 import { getAuthenticatedAdvertiserUser } from "../../../../../lib/auth/advertiser-auth-http.js";
+import { canViewKeywordWorkNotes } from "../../../../../lib/auth/keyword-work-note-access.js";
 import { assertUserCanAccessSession } from "../../../../../lib/auth/session-access.js";
 
 export const dynamic = "force-dynamic";
@@ -49,6 +50,7 @@ export async function GET(req, { params }) {
       );
     }
 
+    const showKeywordWorkNotes = canViewKeywordWorkNotes(auth);
     const encoder = new TextEncoder();
 
     const stream = new ReadableStream({
@@ -70,6 +72,7 @@ export async function GET(req, { params }) {
         const unsub = subscribeWorkLive(sessionId, (payload) => {
           try {
             const ev = JSON.parse(payload);
+            if (ev?.type === "work_note_keyword_summary" && !showKeywordWorkNotes) return;
             send(ev);
           } catch {
             // ignore malformed
