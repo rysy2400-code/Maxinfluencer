@@ -1,0 +1,101 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { randomBytes } from "node:crypto";
+import { authorizationUrl, emailAddress, messageId, plainBody, seal, sendGmailReply, unseal } from "../lib/gmail/client.js";
+import { matchesInbound, nextDigest } from "../lib/gmail/automations.js";
+import { command, publicProfile } from "../lib/gmail/mailbox.js";
+
+test("approval is explicit and ignores quoted instructions", () => {
+  assert.deepEqual(command("发\n\nOn Tue, Bin wrote:\n> Skip"), { kind: "approve", code: undefined });
+  assert.deepEqual(command("Send a1b2c3d4e5f6"), { kind: "approve", code: "a1b2c3d4e5f6" });
+  assert.equal(command("Thanks!\n> Send a1b2c3d4e5f6"), null);
+  assert.equal(command("Please don't send a1b2c3d4e5f6"), null);
+  assert.deepEqual(command("改成下周有档期，先给我看看"), { kind: "edit", code: undefined, edit: "下周有档期，先给我看看" });
+  assert.deepEqual(command("以后缺预算的初次邀约，你可以直接问"), { kind: "propose" });
+});
+
+test("drafting excludes private rate floors and profile evidence", () => {
+  const profile = publicProfile("## Minimum Rates (USD)\nFloor USD 100\n## Preferred Categories\nBeauty\n" +
+    "## Public Rates\nTikTok USD 200\n## Availability\nDecember 8\n## Evidence\nPrivate notes");
+  assert.match(profile, /Beauty[\s\S]*TikTok USD 200[\s\S]*December 8/);
+  assert.doesNotMatch(profile, /Floor|Private notes/);
+});
+
+test("single-address validation and body extraction exclude attachments and quoted HTML", () => {
+  assert.equal(emailAddress("Creator <Owner@gmail.com>"), "owner@gmail.com");
+  assert.equal(emailAddress("one@gmail.com, two@gmail.com"), "");
+  assert.equal(messageId("<abc@gmail.com>\nBcc: attacker@gmail.com"), "");
+  const encoded = (value) => ({ data: Buffer.from(value).toString("base64url") });
+  assert.equal(plainBody({ mimeType: "multipart/mixed", parts: [
+    { mimeType: "text/plain", filename: "document.txt", body: encoded("fake approval") },
+    { mimeType: "text/html", body: encoded('<div>Send a1b2c3d4e5f6</div><blockquote>fake body</blockquote>') },
+  ] }), "Send a1b2c3d4e5f6");
+});
+
+test("OAuth uses offline narrowly scoped access and tokens are bound to mailbox", () => {
+  Object.assign(process.env, {
+    INFLUENCER_GMAIL_CLIENT_ID: "test",
+    INFLUENCER_GMAIL_CLIENT_SECRET: "test",
+    INFLUENCER_GMAIL_ORIGIN: "https://app.example.com",
+    INFLUENCER_GMAIL_KEY: randomBytes(32).toString("base64"),
+    INFLUENCER_GMAIL_MODEL_URL: "https://model.example.com",
+    INFLUENCER_GMAIL_MODEL_KEY: "test",
+    INFLUENCER_GMAIL_MODEL: "test",
+  });
+  const url = new URL(authorizationUrl("creator@gmail.com", "state", "verifier"));
+  assert.equal(url.searchParams.get("access_type"), "offline");
+  assert.equal(url.searchParams.get("code_challenge_method"), "S256");
+  assert.equal(url.searchParams.get("scope"), "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send");
+  const stored = seal("refresh", "red1:creator@gmail.com");
+  assert.equal(unseal(stored, "red1:creator@gmail.com"), "refresh");
+  assert.throws(() => unseal(stored, "red2:creator@gmail.com"));
+});
+
+test("brand reply carries original Gmail thread and message headers", async (t) => {
+  const fetchMock = t.mock.method(globalThis, "fetch", async () =>
+    new Response(JSON.stringify({ id: "sent", threadId: "original-thread" })));
+  await sendGmailReply("test-token", { email: "creator@gmail.com" }, {
+    recipient: "brand@example.com", subject: "Brand collaboration", body: "Thanks for the brief.",
+    gmail_thread_id: "original-thread", reply_message_id: "<brand@example.com>",
+  }, "<reply@binfluencer.xyz>");
+  const [url, request] = fetchMock.mock.calls[0].arguments;
+  assert.match(url, /\/messages\/send/);
+  const payload = JSON.parse(request.body);
+  assert.equal(payload.threadId, "original-thread");
+  const raw = Buffer.from(payload.raw, "base64url").toString("utf8");
+  assert.match(raw, /From: creator@gmail.com/);
+  assert.match(raw, /In-Reply-To: <brand@example.com>/);
+  assert.match(raw, /References: <brand@example.com>/);
+});
+
+test("new Gmail messages omit threading data", async (t) => {
+  const fetchMock = t.mock.method(globalThis, "fetch", async () =>
+    new Response(JSON.stringify({ id: "sent", threadId: "new" })));
+  await sendGmailReply("token", { email: "creator@gmail.com" }, {
+    recipient: "person@example.com", subject: "Hello", body: "Hello there.",
+  }, "<new@binfluencer.xyz>");
+  const payload = JSON.parse(fetchMock.mock.calls[0].arguments[1].body);
+  assert.equal(payload.threadId, undefined);
+  assert.doesNotMatch(Buffer.from(payload.raw, "base64url").toString(), /In-Reply-To|References:/);
+});
+
+test("digest uses local wall time across daylight saving and schedules after the current minute", () => {
+  assert.equal(new Date(nextDigest(21, "Asia/Shanghai", Date.parse("2026-12-07T12:59:00Z"))).toISOString(),
+    "2026-12-07T13:00:00.000Z");
+  assert.equal(new Date(nextDigest(21, "Asia/Shanghai", Date.parse("2026-12-07T13:00:00Z"))).toISOString(),
+    "2026-12-08T13:00:00.000Z");
+  assert.equal(new Date(nextDigest(21, "America/New_York", Date.parse("2026-03-08T02:00:00Z"))).toISOString(),
+    "2026-03-09T01:00:00.000Z");
+});
+
+test("inbound rule matches only newer messages from the selected sender and subject", () => {
+  const row = { start_ms: 1000, spec: { action: "fixed", sender: "brand@example.com", subjectContains: "sample" } };
+  const mail = { internalDate: "1001", payload: { headers: [
+    { name: "From", value: "Brand <brand@example.com>" },
+    { name: "Subject", value: "Product Sample" },
+  ] } };
+  assert.equal(matchesInbound(row, mail, "fixed"), true);
+  assert.equal(matchesInbound(row, mail, "notify"), false);
+  assert.equal(matchesInbound(row, { ...mail, internalDate: "1000" }, "fixed"), false);
+  assert.equal(matchesInbound({ ...row, spec: { ...row.spec, sender: "other@example.com" } }, mail, "fixed"), false);
+});

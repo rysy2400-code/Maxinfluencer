@@ -8,6 +8,8 @@
     "dev:clean": "npm run clean && next dev",
     "build": "next build",
     "start": "next start",
+    "gmail:migrate": "node scripts/migrate-influencer-gmail.js",
+    "gmail:worker": "node scripts/process-influencer-gmail.js --watch",
     "lint": "next lint",
     "test:account-admin": "node scripts/test-account-admin-validation.mjs",
     "test:captcha-handoff": "node scripts/test-captcha-human-handoff.mjs",

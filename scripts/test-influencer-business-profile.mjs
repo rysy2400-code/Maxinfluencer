@@ -22,8 +22,8 @@ assert.equal(isExplicitDoNotContact("Please remove this address from your outrea
 assert.equal(isExplicitDoNotContact("We cannot do this campaign, but keep us in mind."), false);
 
 const quotedProfile = BUSINESS_PROFILE_TEMPLATE.replace(
-  "## Preferred Categories",
-  "| YouTube | 60–90s integration | 1 | 400 | USD 400 | Organic only | 2026-12-01 |\n\n## Preferred Categories"
+  "## Public Rates",
+  "| YouTube | 60–90s integration | 1 | 400 | USD 400 | Organic only | 2026-12-01 |\n\n## Public Rates"
 );
 const account = { platform: "youtube", username: "creator" };
 const ready = seedKnownPlatformProfiles(quotedProfile, [account]);
