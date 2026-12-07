@@ -3,7 +3,7 @@ import test from "node:test";
 import { randomBytes } from "node:crypto";
 import { authorizationUrl, emailAddress, messageId, plainBody, seal, sendGmailReply, unseal } from "../lib/gmail/client.js";
 import { matchesInbound, nextDigest } from "../lib/gmail/automations.js";
-import { command, publicProfile } from "../lib/gmail/mailbox.js";
+import { command, isGmailConnectionRequest, publicProfile } from "../lib/gmail/mailbox.js";
 
 test("approval is explicit and ignores quoted instructions", () => {
   assert.deepEqual(command("发\n\nOn Tue, Bin wrote:\n> Skip"), { kind: "approve", code: undefined });
@@ -98,4 +98,13 @@ test("inbound rule matches only newer messages from the selected sender and subj
   assert.equal(matchesInbound(row, mail, "notify"), false);
   assert.equal(matchesInbound(row, { ...mail, internalDate: "1000" }, "fixed"), false);
   assert.equal(matchesInbound({ ...row, spec: { ...row.spec, sender: "other@example.com" } }, mail, "fixed"), false);
+});
+
+test("connect requests accept the common Chinese alias and a subject-only instruction", () => {
+  assert.equal(isGmailConnectionRequest("链接gmail"), true);
+  assert.equal(isGmailConnectionRequest("Please connect my Gmail"), true);
+  assert.equal(isGmailConnectionRequest("请连接我的 Gmail。"), true);
+  assert.equal(isGmailConnectionRequest("", "链接 Gmail"), true);
+  assert.equal(isGmailConnectionRequest("我不想链接 Gmail", "链接 Gmail"), false);
+  assert.equal(isGmailConnectionRequest("> 链接 Gmail"), false);
 });
