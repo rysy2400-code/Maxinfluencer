@@ -16,20 +16,25 @@ const { enabled, config, gmailAccess } = await import("../lib/gmail/client.js");
 if (!enabled() || !gmailAccess().ids?.length) throw new Error("A restricted preview mailbox is required.");
 const { base } = config();
 const { GET: connect } = await import("../app/api/influencers/gmail/connect/route.js");
+const { POST: push } = await import("../app/api/influencers/gmail/push/route.js");
 const { GET: callback } = await import("../app/api/influencers/gmail/callback/route.js");
 const { pollGmailMailboxes } = await import("../lib/gmail/mailbox.js");
 const { sendPreviewInvitation } = await import("./invite-influencer-gmail-preview.mjs");
 
 const routes = new Map([
-  ["/api/influencers/gmail/connect", connect],
-  ["/api/influencers/gmail/callback", callback],
+  ["GET /api/influencers/gmail/connect", connect],
+  ["GET /api/influencers/gmail/callback", callback],
+  ["POST /api/influencers/gmail/push", push],
 ]);
 const server = createServer(async (request, reply) => {
   try {
     const url = new URL(request.url, base);
-    const route = request.method === "GET" && url.origin === base && routes.get(url.pathname);
+    const route = url.origin === base && routes.get(request.method + " " + url.pathname);
     const response = route
-      ? await route(new NextRequest(url, { headers: request.headers }))
+      ? await route(new NextRequest(url, {
+        method: request.method, headers: request.headers,
+        ...(request.method === "POST" ? { body: Readable.toWeb(request), duplex: "half" } : {}),
+      }))
       : new Response("Not found.", { status: 404 });
     reply.statusCode = response.status;
     for (const [name, value] of response.headers) reply.setHeader(name, value);
@@ -61,5 +66,7 @@ async function waitForPreviewRequest() {
   }
   setTimeout(waitForPreviewRequest, 5000);
 }
-void waitForPreviewRequest();
-await poll();
+if (process.env.INFLUENCER_GMAIL_WEB_ONLY !== "1") {
+  void waitForPreviewRequest();
+  await poll();
+}
