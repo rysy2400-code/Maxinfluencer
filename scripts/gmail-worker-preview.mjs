@@ -1,0 +1,44 @@
+import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+import dotenv from "dotenv";
+
+// Only the Gmail settings cross the boundary into the existing email event process.
+function configure() {
+  dotenv.config({ path: ".env.local", quiet: true });
+  dotenv.config({ path: ".env", quiet: true });
+  const settings = dotenv.parse(readFileSync(new URL("../preview.env", import.meta.url)));
+  for (const [key, value] of Object.entries(settings)) {
+    if (key.startsWith("INFLUENCER_GMAIL_")) process.env[key] = value;
+  }
+  process.env.INFLUENCER_GMAIL_MODEL_URL ||= process.env.DEEPSEEK_API_URL;
+  process.env.INFLUENCER_GMAIL_MODEL_KEY ||= process.env.DEEPSEEK_API_KEY;
+  process.env.INFLUENCER_GMAIL_MODEL ||= process.env.DEEPSEEK_MODEL;
+  if (process.env.INFLUENCER_GMAIL_PUBLIC === "1" || !process.env.INFLUENCER_GMAIL_PREVIEW_EMAIL) {
+    throw new Error("The Gmail preview worker requires a restricted mailbox");
+  }
+}
+
+export async function routePreviewGmailEvent(event) {
+  if (String(event.to_email || "").toLowerCase() !== "bin@binfluencer.xyz") return false;
+  configure();
+  const { gmailAccountAllowed } = await import("../lib/gmail/client.js");
+  const { handleBinGmailEvent } = await import("../lib/gmail/mailbox.js");
+  const email = String(event.from_email || "").toLowerCase();
+  const legacyId = process.env.INFLUENCER_GMAIL_PREVIEW_INFLUENCER;
+  const normalized = email === process.env.INFLUENCER_GMAIL_PREVIEW_EMAIL.toLowerCase()
+    ? { ...event, influencer_id: legacyId } : event;
+  if (!gmailAccountAllowed(normalized.influencer_id, email)) return false;
+  const route = await handleBinGmailEvent(normalized);
+  if (!route) return false;
+  if (route !== true) {
+    const { processGmailConversation } = await import("./process-influencer-email-events.js");
+    await processGmailConversation(normalized, route);
+  }
+  return true;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  configure();
+  process.argv.push("--watch");
+  await import("./process-influencer-gmail.js");
+}
