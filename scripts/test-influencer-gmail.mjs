@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { randomBytes } from "node:crypto";
 import { authorizationUrl, emailAddress, hash, gmailAccess, gmailAccountAllowed, messageId, plainBody, seal, sendGmailReply, unseal } from "../lib/gmail/client.js";
+import { handleMailTool } from "../lib/gmail/tools.js";
 import { matchesInbound, nextDigest } from "../lib/gmail/automations.js";
 import { command, formatDraftNotice, formatSentReceipt, isGmailConnectionRequest, publicProfile, selectReferencedDraft } from "../lib/gmail/mailbox.js";
 
@@ -177,4 +178,46 @@ test("sent receipts use the brand name and fall back to a short acknowledgment",
   assert.equal(formatSentReceipt({ ...draft, basis: "legacy notes" }, true), "已发送。");
   assert.equal(formatSentReceipt({ ...draft, basis: JSON.stringify({ brand: draft.recipient }) }), "Sent.");
   assert.equal(formatSentReceipt({ ...draft, auto_selected: 1 }, true), "已自动回复 Northstar Tools。");
+});
+
+test("recent Gmail summary uses incoming matches and plain model text", async (t) => {
+  const settings = {
+    CLIENT_ID: "client", CLIENT_SECRET: "secret", ORIGIN: "https://example.com",
+    KEY: Buffer.alloc(32).toString("base64"), MODEL_URL: "https://example.com/model",
+    MODEL_KEY: "test", MODEL: "test",
+  };
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const parsed = new URL(url);
+    if (parsed.pathname.endsWith("/messages")) {
+      assert.match(parsed.searchParams.get("q"), /^after:\d+ -in:sent -in:drafts -from:bin@/);
+      return Response.json({ messages: [{ id: "incoming" }] });
+    }
+    if (parsed.pathname.endsWith("/messages/incoming")) {
+      return Response.json({ id: "incoming", threadId: "thread" });
+    }
+    const mail = (id, label) => ({
+      id, labelIds: [label], payload: { headers: [{ name: "Subject", value: "Northstar" }] },
+    });
+    if (parsed.pathname.endsWith("/threads/thread")) {
+      return Response.json({ messages: [mail("incoming", "INBOX"), mail("outgoing", "SENT"), mail("draft", "DRAFT")] });
+    }
+    const { evidence } = JSON.parse(JSON.parse(init.body).messages[1].content);
+    assert.equal(evidence[0].matchingEmails.length, 1);
+    assert.deepEqual(evidence[0].context.map((item) => item.sentByOwner), [true]);
+    return Response.json({ choices: [{ message: { content: "1. Northstar 询问合作意愿，你已回复请先发 brief。" } }] });
+  });
+  const saved = {};
+  for (const [key, value] of Object.entries(settings)) {
+    const name = "INFLUENCER_GMAIL_" + key;
+    saved[name] = process.env[name];
+    process.env[name] = value;
+  }
+  t.after(() => {
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  const summary = await handleMailTool("token", { email: "owner@example.com" }, {}, { kind: "search" }, "帮我看看近24h收到哪些邮件");
+  assert.equal(summary, "过去 24 小时有 1 封新来信：\n1. Northstar 询问合作意愿，你已回复请先发 brief。");
 });
