@@ -4,7 +4,7 @@ import { randomBytes } from "node:crypto";
 import { authorizationUrl, emailAddress, hash, gmailAccess, gmailAccountAllowed, messageId, plainBody, seal, sendGmailReply, unseal } from "../lib/gmail/client.js";
 import { handleMailTool } from "../lib/gmail/tools.js";
 import { matchesInbound, nextDigest } from "../lib/gmail/automations.js";
-import { command, formatDraftNotice, formatSentReceipt, isGmailConnectionRequest, publicProfile, selectReferencedDraft } from "../lib/gmail/mailbox.js";
+import { command, formatDraftNotice, formatSentReceipt, isGmailConnectionRequest, matchesGmailConversation, publicProfile, selectReferencedDraft } from "../lib/gmail/mailbox.js";
 
 test("approval is explicit and ignores quoted instructions", () => {
   assert.deepEqual(command("发\n\nOn Tue, Bin wrote:\n> Skip"), { kind: "approve", code: undefined });
@@ -220,4 +220,16 @@ test("recent Gmail summary uses incoming matches and plain model text", async (t
   });
   const summary = await handleMailTool("token", { email: "owner@example.com" }, {}, { kind: "search" }, "帮我看看近24h收到哪些邮件");
   assert.equal(summary, "过去 24 小时有 1 封新来信：\n1. Northstar 询问合作意愿，你已回复请先发 brief。");
+});
+
+test("an explicit inbox request stays on the Gmail route after an ordinary Bin reply", () => {
+  const connection = { bin_parent: "<root@example.com>", bin_subject: "Bin Gmail 测试", has_refresh_token: 1 };
+  const event = {
+    in_reply_to: "<regular-reply@binfluencer.xyz>", subject: "Re: Bin Gmail 测试",
+    body_text: "帮我看看近24h邮箱里收到了哪些邮件，有什么需要我处理\n\nOn Fri, Bin wrote:\n> Hello",
+  };
+  assert.equal(matchesGmailConversation(event, connection), true);
+  assert.equal(matchesGmailConversation(event, { ...connection, has_refresh_token: 0 }), false);
+  assert.equal(matchesGmailConversation({ ...event, subject: "Re: Campaign" }, connection), false);
+  assert.equal(matchesGmailConversation({ ...event, body_text: "谢谢\n> " + event.body_text }, connection), false);
 });
