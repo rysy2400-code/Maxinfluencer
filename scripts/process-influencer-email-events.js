@@ -7,6 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
  */
 
 import dotenv from "dotenv";
+import { handleProductFeedback } from "../lib/email/product-feedback.js";
 import { gmailIntentGuidance } from "../lib/gmail/intents.js";
 import { executeBinGmailEvent, handleBinGmailEvent } from "../lib/gmail/mailbox.js";
 import path from "path";
@@ -1633,6 +1634,10 @@ async function processEvent(event) {
       [event.id, event.influencer_id]
     );
     if (!claim.affectedRows) return;
+  }
+  if (!DRY_RUN && await handleProductFeedback(event)) {
+    await markEventStatus(event.id, "succeeded", null);
+    return;
   }
   const gmailRoute = !DRY_RUN && await handleBinGmailEvent(event);
   if (gmailRoute === true) {
