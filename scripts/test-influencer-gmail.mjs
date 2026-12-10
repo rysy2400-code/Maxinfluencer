@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { randomBytes } from "node:crypto";
-import { authorizationUrl, emailAddress, hash, gmailAccess, gmailAccountAllowed, messageId, plainBody, seal, sendGmailReply, unseal } from "../lib/gmail/client.js";
+import { authorizationUrl, emailAddress, hash, gmailAccess, gmailAccountAllowed, gmailPreviewBinding, messageId, plainBody, seal, sendGmailReply, unseal } from "../lib/gmail/client.js";
 import { composeSubject, draftMailKind, handleMailTool, selectReplyThread } from "../lib/gmail/tools.js";
 import { matchesInbound, nextDigest } from "../lib/gmail/automations.js";
 import { command, formatDraftNotice, formatSentReceipt, isGmailConnectionRequest, matchesGmailConversation, publicProfile, selectReferencedDraft } from "../lib/gmail/mailbox.js";
@@ -26,6 +26,7 @@ test("single-address validation and body extraction exclude attachments and quot
   assert.equal(emailAddress("Creator <Owner@gmail.com>"), "owner@gmail.com");
   assert.equal(emailAddress("one@gmail.com, two@gmail.com"), "");
   assert.equal(messageId("<abc@gmail.com>\nBcc: attacker@gmail.com"), "");
+  assert.equal(messageId("<0009$ef00$@gmail.com>"), "<0009$ef00$@gmail.com>");
   const encoded = (value) => ({ data: Buffer.from(value).toString("base64url") });
   assert.equal(plainBody({ mimeType: "multipart/mixed", parts: [
     { mimeType: "text/plain", filename: "document.txt", body: encoded("fake approval") },
@@ -259,4 +260,16 @@ test("a new proposed price does not disambiguate an existing offer", () => {
   assert.equal(selectReplyThread(candidates, "问预算能否提高到 1,200 美元"), null);
   assert.equal(selectReplyThread(candidates, "$1200 那封"), work.thread);
   assert.equal(selectReplyThread(candidates, "回复 Northstar desk lamp"), desk.thread);
+});
+
+test("an explicit Gmail preview binding restricts both the mailbox and the creator ID", () => {
+  const access = gmailAccess({
+    INFLUENCER_GMAIL_PREVIEW_IDS: "other",
+    INFLUENCER_GMAIL_PREVIEW_ACCOUNTS: '{"creator":"specific@example.com"}',
+  });
+  assert.equal(gmailPreviewBinding("creator", "specific@example.com", access), true);
+  assert.equal(gmailAccountAllowed("creator", "specific@example.com", access), true);
+  assert.equal(gmailAccountAllowed("creator", "different@example.com", access), false);
+  assert.equal(gmailAccountAllowed("other", "specific@example.com", access), false);
+  assert.throws(() => gmailAccess({ INFLUENCER_GMAIL_PREVIEW_ACCOUNTS: '{"a":"same@example.com","b":"same@example.com"}' }));
 });

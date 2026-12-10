@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { NextResponse } from "next/server.js";
-import { config, enabled, getToken, gmail, hasScopes, gmailAccess, gmailAccountAllowed, seal, unseal } from "../../../../../lib/gmail/client.js";
+import { config, enabled, getToken, gmail, hasScopes, gmailAccess, gmailAccountAllowed, gmailPreviewBinding, seal, unseal } from "../../../../../lib/gmail/client.js";
 import { db, withMailboxLock } from "../../../../../lib/gmail/store.js";
 
 export const runtime = "nodejs";
@@ -91,7 +91,8 @@ export async function GET(request) {
     return await withMailboxLock(invite.influencer_id, async (database) => {
       const [owners] = await database.execute("SELECT DISTINCT influencer_id FROM tiktok_influencer WHERE influencer_email=? LIMIT 2", [invite.email]);
       const ownerId = String(invite.influencer_id);
-      if (!owners.some((owner) => String(owner.influencer_id) === ownerId) || (owners.length !== 1 && ownerId !== access.legacyId)) {
+      if (!gmailPreviewBinding(ownerId, invite.email, access) &&
+          (!owners.some((owner) => String(owner.influencer_id) === ownerId) || (owners.length !== 1 && ownerId !== access.legacyId))) {
         return result("This account cannot be linked. Reply to Bin for assistance.", 409);
       }
       const token = await getToken({ grant_type: "authorization_code", code, code_verifier: claims.verifier,
