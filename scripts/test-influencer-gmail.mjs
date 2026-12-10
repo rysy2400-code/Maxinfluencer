@@ -3,7 +3,7 @@ import test from "node:test";
 import { randomBytes } from "node:crypto";
 import { authorizationUrl, emailAddress, hash, gmailAccess, gmailAccountAllowed, messageId, plainBody, seal, sendGmailReply, unseal } from "../lib/gmail/client.js";
 import { matchesInbound, nextDigest } from "../lib/gmail/automations.js";
-import { command, formatDraftNotice, isGmailConnectionRequest, publicProfile, selectReferencedDraft } from "../lib/gmail/mailbox.js";
+import { command, formatDraftNotice, formatSentReceipt, isGmailConnectionRequest, publicProfile, selectReferencedDraft } from "../lib/gmail/mailbox.js";
 
 test("approval is explicit and ignores quoted instructions", () => {
   assert.deepEqual(command("发\n\nOn Tue, Bin wrote:\n> Skip"), { kind: "approve", code: undefined });
@@ -168,4 +168,13 @@ test("natural short replies approve or skip, but a conditional instruction never
   assert.equal(command("不用回复这封")?.kind, "skip");
   assert.equal(command("edit")?.edit, "");
   assert.notEqual(command("发送\n不过先不要发")?.kind, "approve");
+});
+
+test("sent receipts use the brand name and fall back to a short acknowledgment", () => {
+  const draft = { basis: JSON.stringify({ brand: "Northstar Tools" }), recipient: "bin1@example.com" };
+  assert.equal(formatSentReceipt(draft, true), "已回复 Northstar Tools。");
+  assert.equal(formatSentReceipt(draft), "Replied to Northstar Tools.");
+  assert.equal(formatSentReceipt({ ...draft, basis: "legacy notes" }, true), "已发送。");
+  assert.equal(formatSentReceipt({ ...draft, basis: JSON.stringify({ brand: draft.recipient }) }), "Sent.");
+  assert.equal(formatSentReceipt({ ...draft, auto_selected: 1 }, true), "已自动回复 Northstar Tools。");
 });
