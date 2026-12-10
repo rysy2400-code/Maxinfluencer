@@ -1320,6 +1320,7 @@ async function applyMaintenanceFromDecision({
   influencerId,
   conversationHistory,
   businessProfileMarkdownForPrompt = null,
+  profileModelOptions,
 }) {
   const result = { country: null, profile: null, stopProcessing: false };
   const delta = decision?.profileDelta || null;
@@ -1383,6 +1384,7 @@ async function applyMaintenanceFromDecision({
         },
         conversationHistory,
         profileDelta: delta,
+        modelOptions: profileModelOptions,
       });
       if (result.profile?.doNotContact) {
         await markInfluencerDoNotContact({
@@ -1596,7 +1598,7 @@ profileDelta 使用原有商务资料字段。只从本封经 Gmail 验证的红
         },
       }) }],
       gmailPrompt,
-      { maxTokens: 3500 }
+      { maxTokens: 8192, enableThinking: false, temperature: 0 }
     );
     const decision = JSON.parse(raw.match(/\{[\s\S]*\}/)?.[0] || raw);
     const alreadySaved = Boolean(event.message_id && influencerRow?.businessProfileSourceMessageId === event.message_id);
@@ -1609,6 +1611,7 @@ profileDelta 使用原有商务资料字段。只从本封经 Gmail 验证的红
       influencerId: canonicalEventInfluencerId,
       conversationHistory: [],
       businessProfileMarkdownForPrompt: seededBusinessProfileMarkdown,
+      profileModelOptions: { maxTokens: 8192, enableThinking: false, temperature: 0 },
     });
     if (maintenance.profile?.error) throw new Error("Gmail profile update failed: " + maintenance.profile.error);
     const changes = maintenance.profile?.saved
