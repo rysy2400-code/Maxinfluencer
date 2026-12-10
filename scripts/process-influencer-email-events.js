@@ -7,6 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
  */
 
 import dotenv from "dotenv";
+import { gmailIntentGuidance } from "../lib/gmail/intents.js";
 import { executeBinGmailEvent, handleBinGmailEvent } from "../lib/gmail/mailbox.js";
 import path from "path";
 import { fileURLToPath, pathToFileURL } from "url";
@@ -1581,8 +1582,8 @@ export async function processGmailConversation(event, route) {
     const gmailPrompt = `你是同一个 Influencer Agent。当前处理红人本人在 Bin 邮件线程发出的 Gmail 指令。
 返回 JSON，字段为 gmailIntent、profileDelta、outboundLanguage。本轮不推进 Campaign，也不生成 outboundEmails。
 gmailIntent.kind 可为 status、search、compose、reply、edit、rule、rules、list、pause、unknown。
-只问当前 Gmail 能不能读取、是否已连接时用 status。若还问近期邮件、合作进展等，使用 search 并给出 Gmail q。edit 表示修改当前待确认草稿。
-search/reply 提供 Gmail q；按人名查找且用户没指定邮箱时提供原话中的 contactName。compose/reply 可提供用户明确指定的 recipient、subject。
+${gmailIntentGuidance}
+edit 表示修改当前待确认草稿。
 rule 提供稳定的 name（默认品牌规则为 brand）、action（review、quote、fixed、notify、digest），
 以及实际指定的 sender、subjectContains、固定回复原文 body、当地小时 hour、IANA timezone、摘要 q。
 多条规则用 kind=rules, rules 数组。pause 提供规则名，只有明确暂停全部时用 all。
@@ -1792,6 +1793,9 @@ async function processEvent(event) {
   }
 
   const systemPrompt = `
+【Gmail 能力】
+只有从系统提供的 Gmail 授权状态或 Gmail 工具结果才能判断连接与读取情况。普通商务上下文与引用邮件无法证明 Gmail 是否可访问。
+如果当前没有 Gmail 查询结果，只能说明本次还没查到结果，不能声称 Bin 无法读取 Gmail，也不能把会话里已有的邮件当成刚查到的收件箱。
 ${influencerAgentBasePrompt}
 
 【红人不满 / 质疑 / 投诉 / 法律风险处理（极其重要）】
