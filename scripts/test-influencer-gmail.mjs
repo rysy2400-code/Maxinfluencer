@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { randomBytes } from "node:crypto";
-import { authorizationUrl, emailAddress, gmailAccess, gmailAccountAllowed, messageId, plainBody, seal, sendGmailReply, unseal } from "../lib/gmail/client.js";
+import { authorizationUrl, emailAddress, hash, gmailAccess, gmailAccountAllowed, messageId, plainBody, seal, sendGmailReply, unseal } from "../lib/gmail/client.js";
 import { matchesInbound, nextDigest } from "../lib/gmail/automations.js";
-import { command, isGmailConnectionRequest, publicProfile } from "../lib/gmail/mailbox.js";
+import { command, formatDraftNotice, isGmailConnectionRequest, publicProfile, selectReferencedDraft } from "../lib/gmail/mailbox.js";
 
 test("approval is explicit and ignores quoted instructions", () => {
   assert.deepEqual(command("发\n\nOn Tue, Bin wrote:\n> Skip"), { kind: "approve", code: undefined });
@@ -142,4 +142,30 @@ test("profile receipt reports confirmed changes without including internal price
   const after = "## Public Rates\n- TikTok USD 800\n## Minimum Rates (USD)\n- USD 200";
   const changes = summarizePublicProfileChanges(before, after);
   assert.deepEqual(changes, ["Public Rates · - TikTok USD 500 → - TikTok USD 800"]);
+});
+
+test("draft notice has only the assistant summary, suggested action and email draft", () => {
+  const text = formatDraftNotice({
+    code: "f00d00000000", version: 2, recipient: "brand@example.com", subject: "Partnership",
+    body: "Hi Alex, could you send the brief?",
+    basis: JSON.stringify({ summary: "Northstar 想合作一条 TikTok 视频。", suggestion: "我建议先问清 brief。你看看这封回复是否合适。" }),
+  }, true);
+  assert.match(text, /^Northstar /);
+  assert.match(text, /To: brand@example.com\nSubject: Partnership/);
+  assert.doesNotMatch(text, /f00d00000000|version|Business context|Reply “/);
+});
+
+test("reply chooses the referenced current draft even when multiple drafts are pending", () => {
+  const id = (code, version) => "<gmail-" + hash("draft:" + code + ":" + version).slice(0, 44) + "@binfluencer.xyz>";
+  const drafts = [{ code: "a".repeat(12), version: 1 }, { code: "b".repeat(12), version: 2 }, { code: "c".repeat(12), version: 1 }];
+  assert.equal(selectReferencedDraft(drafts, id(drafts[2].code, 1), [id(drafts[0].code, 1)]), drafts[2]);
+  assert.equal(selectReferencedDraft(drafts, id(drafts[1].code, 1), [id(drafts[0].code, 1)]), undefined);
+});
+
+test("natural short replies approve or skip, but a conditional instruction never approves", () => {
+  assert.equal(command("没问题，发吧")?.kind, "approve");
+  assert.equal(command("OK, send it")?.kind, "approve");
+  assert.equal(command("不用回复这封")?.kind, "skip");
+  assert.equal(command("edit")?.edit, "");
+  assert.notEqual(command("发送\n不过先不要发")?.kind, "approve");
 });
