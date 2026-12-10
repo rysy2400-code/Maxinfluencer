@@ -6,10 +6,67 @@ import { db, withMailboxLock } from "../../../../../lib/gmail/store.js";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-function result(text, status) {
-  const response = new NextResponse(text, { status, headers: { "Cache-Control": "no-store" } });
-  response.cookies.set("bin_gmail_oauth", "", { path: "/api/influencers/gmail/callback", maxAge: 0, secure: true });
+const callbackPath = "/api/influencers/gmail/callback";
+const receiptCookie = "bin_gmail_connected";
+
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, (char) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  })[char]);
+}
+
+function result(text, status, gmailUrl = "https://mail.google.com/mail/") {
+  const connected = status === 200;
+  const title = connected ? "Gmail connected" : "Gmail connection incomplete";
+  const document = `<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${title} | Binfluencer AI</title>
+<style>
+  *{box-sizing:border-box}body{margin:0;padding:48px 20px;min-height:100svh;display:grid;place-content:center;background:#f4f5fa;color:#182033;font:16px/1.55 system-ui,sans-serif}
+  main{width:min(100%,440px);padding:36px;border-radius:24px;background:#fff;border:1px solid #e3e6f0;box-shadow:0 18px 60px #192c5810}
+  header{font-weight:650;color:#39405a;margin-bottom:28px}.status{display:grid;place-items:center;width:48px;height:48px;border-radius:14px;background:${connected ? "#e3f6ed" : "#fff2da"};color:${connected ? "#156449" : "#824b10"};font-size:24px;font-weight:700}
+  h1{font-size:clamp(26px,6vw,34px);line-height:1.15;letter-spacing:-.035em;margin:16px 0 10px}
+  p{margin:0 0 24px;color:#4e5871}a{display:inline-block;background:#35308a;color:white;text-decoration:none;font-weight:650;padding:11px 17px;border-radius:10px}a:hover{background:#252074}a:focus-visible{outline:3px solid #746aff;outline-offset:3px}
+</style>
+<main><header>Binfluencer AI</header><div class="status" aria-hidden="true">${connected ? "✓" : "!"}</div>
+<h1>${title}</h1><p>${escapeHtml(text)}</p>
+<a href="${escapeHtml(gmailUrl)}">${connected ? "Back to my Bin thread" : "Open Gmail"}</a></main></html>`;
+  const response = new NextResponse(document, {
+    status, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" },
+  });
+  response.cookies.set("bin_gmail_oauth", "", { path: callbackPath, maxAge: 0, secure: true });
   return response;
+}
+
+function connected(invite) {
+  const response = NextResponse.redirect(new URL(callbackPath, config().base), 303);
+  response.headers.set("Cache-Control", "no-store");
+  response.headers.set("Referrer-Policy", "no-referrer");
+  response.cookies.set("bin_gmail_oauth", "", { path: callbackPath, maxAge: 0, secure: true });
+  const receipt = seal(JSON.stringify({
+    email: invite.email, messageId: invite.bin_parent, expires: Date.now() + 120000,
+  }), receiptCookie);
+  response.cookies.set(receiptCookie, receipt, {
+    path: callbackPath, httpOnly: true, sameSite: "lax", secure: true, maxAge: 120,
+  });
+  return response;
+}
+
+function connectionReceipt(request) {
+  const receipt = request.cookies.get(receiptCookie)?.value;
+  if (!receipt) return null;
+  try {
+    const { email, messageId, expires } = JSON.parse(unseal(receipt, receiptCookie));
+    if (expires > Date.now() && typeof email === "string" && typeof messageId === "string") {
+      const url = new URL("https://mail.google.com/mail/u/");
+      url.searchParams.set("authuser", email);
+      url.hash = "search/" + encodeURIComponent("in:anywhere rfc822msgid:" + messageId.replace(/^<|>$/g, ""));
+      return result("Return to your conversation with Bin to manage drafts and approvals.", 200, url.href);
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 export async function GET(request) {
@@ -17,6 +74,7 @@ export async function GET(request) {
   const params = new URL(request.url).searchParams;
   const code = params.get("code");
   const state = params.get("state");
+  if (!params.size) return connectionReceipt(request) || result("Open the connection link from Bin to get started.", 400);
   let claims;
   try {
     if (!code || !state) return result("Gmail permission was not granted. Return to your Bin thread to try again.", 400);
@@ -79,7 +137,7 @@ export async function GET(request) {
         await database.rollback();
         throw error;
       }
-      return result("Gmail connected. Return to your email thread with Bin to manage drafts and approvals.", 200);
+      return connected(invite);
     });
   } catch {
     return result("Unable to connect Gmail. Open the link from Bin and retry.", 503);
