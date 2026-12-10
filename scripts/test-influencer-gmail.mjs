@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { randomBytes } from "node:crypto";
 import { authorizationUrl, emailAddress, hash, gmailAccess, gmailAccountAllowed, messageId, plainBody, seal, sendGmailReply, unseal } from "../lib/gmail/client.js";
-import { composeSubject, handleMailTool } from "../lib/gmail/tools.js";
+import { composeSubject, draftMailKind, handleMailTool, selectReplyThread } from "../lib/gmail/tools.js";
 import { matchesInbound, nextDigest } from "../lib/gmail/automations.js";
 import { command, formatDraftNotice, formatSentReceipt, isGmailConnectionRequest, matchesGmailConversation, publicProfile, selectReferencedDraft } from "../lib/gmail/mailbox.js";
 
@@ -245,4 +245,18 @@ test("a new Gmail draft never copies the Bin command subject", () => {
   assert.equal(composeSubject(draft), draft.generated);
   assert.equal(composeSubject({ ...draft, generated: draft.explicit }), "Northstar workspace lamp partnership 1211 UX");
   assert.equal(composeSubject({ ...draft, explicit: "Northstar budget", instruction: "主题用 Northstar budget" }), "Northstar budget");
+});
+
+test("negotiation drafts reply in the original thread unless the owner requests a separate email", () => {
+  assert.equal(draftMailKind("compose", "给 Alex 起草一封邮件，问预算能否提高到 2,000 美元"), "reply");
+  assert.equal(draftMailKind("reply", "另发一封邮件，问预算能否提高到 2,000 美元"), "compose");
+  assert.equal(draftMailKind("compose", "给 Alex 起草一封自我介绍"), "compose");
+});
+test("a new proposed price does not disambiguate an existing offer", () => {
+  const desk = { thread: { id: "desk" }, subject: "Northstar desk lamp", usd: "1,100" };
+  const work = { thread: { id: "work" }, subject: "Northstar workspace lamp", usd: "1,200" };
+  const candidates = [desk, work];
+  assert.equal(selectReplyThread(candidates, "问预算能否提高到 1,200 美元"), null);
+  assert.equal(selectReplyThread(candidates, "$1200 那封"), work.thread);
+  assert.equal(selectReplyThread(candidates, "回复 Northstar desk lamp"), desk.thread);
 });
