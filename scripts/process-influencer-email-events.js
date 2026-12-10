@@ -1611,7 +1611,7 @@ profileDelta 使用原有商务资料字段。只从本封经 Gmail 验证的红
       influencerId: canonicalEventInfluencerId,
       conversationHistory: [],
       businessProfileMarkdownForPrompt: seededBusinessProfileMarkdown,
-      profileModelOptions: { maxTokens: 8192, enableThinking: false, temperature: 0 },
+      profileModelOptions: { maxTokens: 24576, timeoutMs: 90000, enableThinking: false, temperature: 0 },
     });
     if (maintenance.profile?.error) throw new Error("Gmail profile update failed: " + maintenance.profile.error);
     const changes = maintenance.profile?.saved
