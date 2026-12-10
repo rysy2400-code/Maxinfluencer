@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { NextResponse } from "next/server.js";
-import { config, enabled, getToken, gmail, hasScopes, preview, seal, unseal } from "../../../../../lib/gmail/client.js";
+import { config, enabled, getToken, gmail, hasScopes, gmailAccess, gmailAccountAllowed, seal, unseal } from "../../../../../lib/gmail/client.js";
 import { db, withMailboxLock } from "../../../../../lib/gmail/store.js";
 
 export const runtime = "nodejs";
@@ -28,9 +28,14 @@ export async function GET(request) {
     const [invite] = await db(
       "SELECT * FROM influencer_gmail_invites WHERE token_hash=? AND used_at IS NULL AND expires_at>NOW()", [claims.digest]
     );
-    const test = preview();
-    if (!invite || (test && (invite.email !== test.email || invite.influencer_id !== test.influencerId))) return result("This link expired. Reply to Bin to request a new one.", 410);
+    const access = gmailAccess();
+    if (!invite || !gmailAccountAllowed(invite.influencer_id, invite.email, access)) return result("This link expired. Reply to Bin to request a new one.", 410);
     return await withMailboxLock(invite.influencer_id, async (database) => {
+      const [owners] = await database.execute("SELECT DISTINCT influencer_id FROM tiktok_influencer WHERE influencer_email=? LIMIT 2", [invite.email]);
+      const ownerId = String(invite.influencer_id);
+      if (!owners.some((owner) => String(owner.influencer_id) === ownerId) || (owners.length !== 1 && ownerId !== access.legacyId)) {
+        return result("This account cannot be linked. Reply to Bin for assistance.", 409);
+      }
       const token = await getToken({ grant_type: "authorization_code", code, code_verifier: claims.verifier,
         redirect_uri: config().redirect_uri });
       if (!token.refresh_token || !hasScopes(token)) return result("Allow both Gmail permissions to finish connecting.", 400);

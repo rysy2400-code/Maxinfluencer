@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { NextResponse } from "next/server.js";
-import { authorizationUrl, enabled, hash, preview, seal } from "../../../../../lib/gmail/client.js";
+import { authorizationUrl, enabled, hash, gmailAccountAllowed, seal } from "../../../../../lib/gmail/client.js";
 import { db } from "../../../../../lib/gmail/store.js";
 
 export const runtime = "nodejs";
@@ -12,9 +12,9 @@ export async function GET(request) {
   if (!/^[\w-]{43}$/.test(token)) return new Response("Invalid invitation.", { status: 400 });
   const digest = hash(token);
   const [invite] = await db(
-    "SELECT email FROM influencer_gmail_invites WHERE token_hash=? AND used_at IS NULL AND expires_at>NOW()", [digest]
+    "SELECT influencer_id,email FROM influencer_gmail_invites WHERE token_hash=? AND used_at IS NULL AND expires_at>NOW()", [digest]
   );
-  if (!invite || (preview() && invite.email !== preview().email)) return new Response("This link expired. Reply to Bin to request a new one.", { status: 410 });
+  if (!invite || !gmailAccountAllowed(invite.influencer_id, invite.email)) return new Response("This link expired. Reply to Bin to request a new one.", { status: 410 });
   const state = randomBytes(24).toString("base64url");
   const verifier = randomBytes(32).toString("base64url");
   const url = authorizationUrl(invite.email, state, verifier);

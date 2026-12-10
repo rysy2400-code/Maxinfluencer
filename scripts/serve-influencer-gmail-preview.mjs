@@ -12,8 +12,8 @@ process.env.INFLUENCER_GMAIL_MODEL_URL ||= process.env.DEEPSEEK_API_URL;
 process.env.INFLUENCER_GMAIL_MODEL_KEY ||= process.env.DEEPSEEK_API_KEY;
 process.env.INFLUENCER_GMAIL_MODEL ||= process.env.DEEPSEEK_MODEL;
 
-const { enabled, config, preview } = await import("../lib/gmail/client.js");
-if (!enabled() || !preview()) throw new Error("A restricted preview mailbox is required.");
+const { enabled, config, gmailAccess } = await import("../lib/gmail/client.js");
+if (!enabled() || !gmailAccess().ids?.length) throw new Error("A restricted preview mailbox is required.");
 const { base } = config();
 const { GET: connect } = await import("../app/api/influencers/gmail/connect/route.js");
 const { GET: callback } = await import("../app/api/influencers/gmail/callback/route.js");

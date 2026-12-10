@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { randomBytes } from "node:crypto";
-import { authorizationUrl, emailAddress, messageId, plainBody, seal, sendGmailReply, unseal } from "../lib/gmail/client.js";
+import { authorizationUrl, emailAddress, gmailAccess, gmailAccountAllowed, messageId, plainBody, seal, sendGmailReply, unseal } from "../lib/gmail/client.js";
 import { matchesInbound, nextDigest } from "../lib/gmail/automations.js";
 import { command, isGmailConnectionRequest, publicProfile } from "../lib/gmail/mailbox.js";
 
@@ -107,4 +107,23 @@ test("connect requests accept the common Chinese alias and a subject-only instru
   assert.equal(isGmailConnectionRequest("", "链接 Gmail"), true);
   assert.equal(isGmailConnectionRequest("我不想链接 Gmail", "链接 Gmail"), false);
   assert.equal(isGmailConnectionRequest("> 链接 Gmail"), false);
+});
+
+test("Gmail preview admits multiple creator IDs and keeps the legacy mailbox bound", () => {
+  const access = gmailAccess({
+    INFLUENCER_GMAIL_PREVIEW_IDS: "creator-a, creator-b, creator-a",
+    INFLUENCER_GMAIL_PREVIEW_EMAIL: "Legacy@example.com",
+    INFLUENCER_GMAIL_PREVIEW_INFLUENCER: "legacy",
+  });
+  assert.equal(gmailAccountAllowed("creator-a", "a@example.com", access), true);
+  assert.equal(gmailAccountAllowed("creator-b", "b@example.com", access), true);
+  assert.equal(gmailAccountAllowed("legacy", "legacy@example.com", access), true);
+  assert.equal(gmailAccountAllowed("legacy", "a@example.com", access), false);
+  assert.equal(gmailAccountAllowed("another", "a@example.com", access), false);
+});
+
+test("Gmail access stays closed without configuration and requires explicit public mode", () => {
+  assert.equal(gmailAccountAllowed("creator", "a@example.com", gmailAccess({})), false);
+  assert.equal(gmailAccountAllowed("creator", "a@example.com", gmailAccess({ INFLUENCER_GMAIL_PUBLIC: "1" })), true);
+  assert.throws(() => gmailAccess({ INFLUENCER_GMAIL_PUBLIC: "1", INFLUENCER_GMAIL_PREVIEW_IDS: "creator" }));
 });

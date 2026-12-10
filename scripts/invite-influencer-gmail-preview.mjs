@@ -10,7 +10,7 @@ process.env.INFLUENCER_GMAIL_MODEL_URL ||= process.env.DEEPSEEK_API_URL;
 process.env.INFLUENCER_GMAIL_MODEL_KEY ||= process.env.DEEPSEEK_API_KEY;
 process.env.INFLUENCER_GMAIL_MODEL ||= process.env.DEEPSEEK_MODEL;
 
-const { messageId, preview } = await import("../lib/gmail/client.js");
+const { gmailAccess, gmailAccountAllowed, messageId, preview } = await import("../lib/gmail/client.js");
 const { handleBinGmailEvent } = await import("../lib/gmail/mailbox.js");
 const { db } = await import("../lib/gmail/store.js");
 const { REPLY_HANDOFF_MAILBOX: bin } = await import("../lib/email/influencer-thread-mail.js");
@@ -19,7 +19,8 @@ const { default: pool } = await import("../lib/db/mysql-tiktok.js");
 const { getOutboundAccountByEmail } = await import("../lib/email/enterprise-mail-client.js");
 
 const test = preview();
-if (!test) throw new Error("A restricted preview mailbox is required.");
+const access = gmailAccess();
+if (!access.ids?.length) throw new Error("A restricted preview mailbox is required.");
 const startedAt = new Date(Date.now() - 5 * 60_000);
 
 function isRequest(body, subject) {
@@ -33,11 +34,11 @@ function previewKey(id) {
 
 async function sendOnce(event) {
   const id = messageId(event.message_id);
-  if (!id) return false;
+  if (!id || !gmailAccountAllowed(event.influencer_id, event.from_email, access)) return false;
   const key = previewKey(id);
   const [sent] = await db("SELECT 1 FROM influencer_gmail_invites WHERE event_id IN (?,?)", [key, event.id || key]);
   if (sent) return false;
-  return await handleBinGmailEvent({ ...event, id: key, influencer_id: test.influencerId, body_text: "Connect my Gmail" }) === true;
+  return await handleBinGmailEvent({ ...event, id: key, body_text: "Connect my Gmail" }) === true;
 }
 
 function textPart(part) {
@@ -47,6 +48,7 @@ function textPart(part) {
 }
 
 async function checkImap() {
+  if (!test) return false;
   const account = await getOutboundAccountByEmail(bin);
   if (!account?.imap) return false;
   const imap = new ImapFlow({ host: account.imap, port: 993, secure: true, logger: false,
@@ -70,7 +72,7 @@ async function checkImap() {
       const part = textPart(mail.bodyStructure);
       const result = part ? await imap.downloadMany(uid, [part], { uid: true, maxBytes: 4096 }) : {};
       if (!isRequest(result[part]?.content?.toString("utf8"), envelope.subject)) continue;
-      if (await sendOnce({ from_email: test.email, to_email: bin, subject: envelope.subject, message_id: id })) return true;
+      if (await sendOnce({ influencer_id: test.influencerId, from_email: test.email, to_email: bin, subject: envelope.subject, message_id: id })) return true;
     }
     return false;
   } finally {
@@ -82,9 +84,9 @@ let nextImapCheck = 0;
 
 export async function sendPreviewInvitation() {
   const events = await db(`SELECT e.* FROM tiktok_influencer_email_events e
-    WHERE e.from_email=? AND e.to_email=? AND e.received_at>=?
+    WHERE e.influencer_id IN (?) AND e.to_email=? AND e.received_at>=?
     AND NOT EXISTS (SELECT 1 FROM influencer_gmail_invites i WHERE i.event_id=e.id)
-    ORDER BY e.id DESC LIMIT 30`, [test.email, bin, startedAt]);
+    ORDER BY e.id DESC LIMIT 30`, [access.ids, bin, startedAt]);
   for (const event of events) {
     if (isRequest(event.body_text, event.subject) && await sendOnce(event)) return true;
   }
