@@ -1580,7 +1580,8 @@ export async function processGmailConversation(event, route) {
   await executeBinGmailEvent(event, route, async (instruction, automations) => {
     const gmailPrompt = `你是同一个 Influencer Agent。当前处理红人本人在 Bin 邮件线程发出的 Gmail 指令。
 返回 JSON，字段为 gmailIntent、profileDelta、outboundLanguage。本轮不推进 Campaign，也不生成 outboundEmails。
-gmailIntent.kind 可为 search、compose、reply、edit、rule、rules、list、pause、unknown。edit 表示修改当前待确认草稿。
+gmailIntent.kind 可为 status、search、compose、reply、edit、rule、rules、list、pause、unknown。
+只问当前 Gmail 能不能读取、是否已连接时用 status。若还问近期邮件、合作进展等，使用 search 并给出 Gmail q。edit 表示修改当前待确认草稿。
 search/reply 提供 Gmail q；按人名查找且用户没指定邮箱时提供原话中的 contactName。compose/reply 可提供用户明确指定的 recipient、subject。
 rule 提供稳定的 name（默认品牌规则为 brand）、action（review、quote、fixed、notify、digest），
 以及实际指定的 sender、subjectContains、固定回复原文 body、当地小时 hour、IANA timezone、摘要 q。
