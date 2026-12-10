@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { randomBytes } from "node:crypto";
 import { authorizationUrl, emailAddress, hash, gmailAccess, gmailAccountAllowed, messageId, plainBody, seal, sendGmailReply, unseal } from "../lib/gmail/client.js";
-import { handleMailTool } from "../lib/gmail/tools.js";
+import { composeSubject, handleMailTool } from "../lib/gmail/tools.js";
 import { matchesInbound, nextDigest } from "../lib/gmail/automations.js";
 import { command, formatDraftNotice, formatSentReceipt, isGmailConnectionRequest, matchesGmailConversation, publicProfile, selectReferencedDraft } from "../lib/gmail/mailbox.js";
 
@@ -232,4 +232,17 @@ test("an explicit inbox request stays on the Gmail route after an ordinary Bin r
   assert.equal(matchesGmailConversation(event, { ...connection, has_refresh_token: 0 }), false);
   assert.equal(matchesGmailConversation({ ...event, subject: "Re: Campaign" }, connection), false);
   assert.equal(matchesGmailConversation({ ...event, body_text: "谢谢\n> " + event.body_text }, connection), false);
+});
+
+test("a new Gmail draft never copies the Bin command subject", () => {
+  const draft = {
+    explicit: "Re: Bin Gmail 新版成功页复测 1210",
+    commandSubjects: ["Bin Gmail 新版成功页复测 1210"],
+    generated: "Northstar workspace lamp partnership — budget follow-up",
+    fallback: "Re: Northstar workspace lamp partnership 1211 UX",
+    instruction: "给 Alex 起草一封邮件，问预算能否提高到 2,000 美元",
+  };
+  assert.equal(composeSubject(draft), draft.generated);
+  assert.equal(composeSubject({ ...draft, generated: draft.explicit }), "Northstar workspace lamp partnership 1211 UX");
+  assert.equal(composeSubject({ ...draft, explicit: "Northstar budget", instruction: "主题用 Northstar budget" }), "Northstar budget");
 });
