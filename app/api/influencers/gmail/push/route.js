@@ -33,6 +33,7 @@ export async function POST(request) {
     return new Response(null, { status: 400 });
   }
   // A push is only a wake-up signal. The worker advances the durable Gmail history cursor.
-  await db("UPDATE influencer_gmail_connections SET last_poll_at=NULL WHERE email=? AND refresh_token IS NOT NULL", [email]);
+  const changed = await db("UPDATE influencer_gmail_connections SET last_poll_at=NULL WHERE email=? AND refresh_token IS NOT NULL", [email]);
+  if (changed.affectedRows) console.log("[Bin Gmail push] Mailbox wake-up accepted");
   return new Response(null, { status: 204 });
 }
