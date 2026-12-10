@@ -72,5 +72,6 @@ CREATE TABLE IF NOT EXISTS influencer_gmail_automations (
 CREATE TABLE IF NOT EXISTS influencer_gmail_automation_runs (
   influencer_id VARCHAR(191) NOT NULL,
   run_key VARCHAR(191) NOT NULL,
+  delivery_status VARCHAR(12) NOT NULL DEFAULT 'sent',
   PRIMARY KEY (influencer_id,run_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

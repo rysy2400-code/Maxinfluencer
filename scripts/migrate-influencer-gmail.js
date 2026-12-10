@@ -15,6 +15,11 @@ try {
   if (!Number(column.present)) {
     await pool.query("ALTER TABLE influencer_gmail_connections ADD COLUMN watch_renew_at_ms BIGINT");
   }
+  const [[deliveryColumn]] = await pool.query(`SELECT COUNT(*) AS present FROM information_schema.columns
+    WHERE table_schema=DATABASE() AND table_name='influencer_gmail_automation_runs' AND column_name='delivery_status'`);
+  if (!Number(deliveryColumn.present)) {
+    await pool.query("ALTER TABLE influencer_gmail_automation_runs ADD COLUMN delivery_status VARCHAR(12) NOT NULL DEFAULT 'sent'");
+  }
   const [[legacy]] = await pool.query(`SELECT COUNT(*) AS present FROM information_schema.tables
     WHERE table_schema=DATABASE() AND table_name='influencer_gmail_watches'`);
   if (Number(legacy.present)) {

@@ -127,3 +127,19 @@ test("Gmail access stays closed without configuration and requires explicit publ
   assert.equal(gmailAccountAllowed("creator", "a@example.com", gmailAccess({ INFLUENCER_GMAIL_PUBLIC: "1" })), true);
   assert.throws(() => gmailAccess({ INFLUENCER_GMAIL_PUBLIC: "1", INFLUENCER_GMAIL_PREVIEW_IDS: "creator" }));
 });
+
+
+test("links open the Gmail account that Bin connected", async () => {
+  const { threadLink } = await import("../lib/gmail/tools.js");
+  const link = new URL(threadLink("thread-123", "creator@example.com"));
+  assert.equal(link.searchParams.get("authuser"), "creator@example.com");
+  assert.equal(link.hash, "#all/thread-123");
+});
+
+test("profile receipt reports confirmed changes without including internal price floors", async () => {
+  const { summarizePublicProfileChanges } = await import("../lib/influencer/business-profile.js");
+  const before = "## Public Rates\n- TikTok USD 500\n## Minimum Rates (USD)\n- USD 100";
+  const after = "## Public Rates\n- TikTok USD 800\n## Minimum Rates (USD)\n- USD 200";
+  const changes = summarizePublicProfileChanges(before, after);
+  assert.deepEqual(changes, ["Public Rates · - TikTok USD 500 → - TikTok USD 800"]);
+});
