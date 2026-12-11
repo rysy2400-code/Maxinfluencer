@@ -7,6 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
  */
 
 import dotenv from "dotenv";
+import { gmailTrialOfferAllowed, handleGmailTrialResponse, saveGmailTrialInterest } from "../lib/gmail/trial-interest.js";
 import { handleProductFeedback } from "../lib/email/product-feedback.js";
 import { gmailIntentGuidance } from "../lib/gmail/intents.js";
 import { executeBinGmailEvent, handleBinGmailEvent } from "../lib/gmail/mailbox.js";
@@ -791,6 +792,10 @@ async function handleOutboundEmails(decision, event, executions) {
       );
     }
 
+    if (!sendErr && email.businessProfileMailStep === "gmail_trial_offer" && result?.messageId && influencerId) {
+      await saveGmailTrialInterest(influencerId, event.id, result.messageId, "asked");
+    }
+
     if (sendErr) {
       console.error(
         "[ProcessInfluencerEmailEvents] sendMail 失败：",
@@ -1439,7 +1444,7 @@ async function loadBusinessProfileMailSteps(influencerId, eventId) {
   return rows;
 }
 
-async function applyBusinessProfileMailStep({ decision, event, influencerId, steps, markdown, profile }) {
+async function applyBusinessProfileMailStep({ decision, event, influencerId, steps, markdown, profile, gmailTrialEligible }) {
   const followup = decision.businessProfileFollowup || {};
   const hasStep = (step) => steps.some((entry) => entry.step === step);
   const inviteSent = steps.some((entry) =>
@@ -1462,8 +1467,7 @@ async function applyBusinessProfileMailStep({ decision, event, influencerId, ste
 
   const allowed = {
     profile_questions: !hasStep("profile_questions"),
-    mailbox_invite: !hasStep("mailbox_invite") &&
-      isBusinessMailboxProfileReady(profile?.saved ? profile.profileMarkdown : markdown),
+    gmail_trial_offer: gmailTrialEligible && !decision.profileDelta?.questions?.length && isBusinessMailboxProfileReady(profile?.saved ? profile.profileMarkdown : markdown),
     decline_feedback: inviteSent && followup.explicitDecline === true &&
       !candidateReason && !hasStep("decline_feedback") && !steps.some((entry) => entry.declineReason),
   };
@@ -1480,9 +1484,8 @@ async function applyBusinessProfileMailStep({ decision, event, influencerId, ste
     if (!eligibleReply || !from || to !== from || used.has(step)) return [];
     used.add(step);
     const body = String(email.body || email.bodyText || "");
-    const hasMailbox = body.toLowerCase().includes(REPLY_HANDOFF_MAILBOX);
     if (Object.hasOwn(allowed, step) && allowed[step] && body.trim() &&
-        (step !== "mailbox_invite" || hasMailbox)) {
+        (step !== "gmail_trial_offer" || !/https?:|授权链接|connection link/i.test(body))) {
       return [email];
     }
     const fallback = typeof email.fallbackBody === "string" ? email.fallbackBody.trim() : "";
@@ -1639,6 +1642,10 @@ async function processEvent(event) {
     await markEventStatus(event.id, "succeeded", null);
     return;
   }
+  if (!DRY_RUN && await handleGmailTrialResponse(event)) {
+    await markEventStatus(event.id, "succeeded", null);
+    return;
+  }
   const gmailRoute = !DRY_RUN && await handleBinGmailEvent(event);
   if (gmailRoute === true) {
     await markEventStatus(event.id, "succeeded");
@@ -1709,7 +1716,9 @@ async function processEvent(event) {
     preferredInReplyToMessageId: event.message_id || null,
   });
 
+  const gmailTrialEligible = !DRY_RUN && await gmailTrialOfferAllowed(event, canonicalEventInfluencerId);
   const payload = {
+    gmailTrialEligible,
     influencerId: canonicalEventInfluencerId || null,
     email: {
       from: event.from_email,
@@ -1906,7 +1915,7 @@ ${influencerAgentBasePrompt}
         "to": "influencer@example.com",    // 可选，默认发给当前邮件的 from
         "subject": "Re: xxx",              // 可选，如不确定可以留空，由系统统一使用线程标题
         "body": "完整邮件正文（使用 outboundLanguage 指定的语言）",
-        "businessProfileMailStep": "profile_questions|mailbox_invite|decline_feedback|null",
+        "businessProfileMailStep": "profile_questions|gmail_trial_offer|null",
         "fallbackBody": "带以上步骤时，另给完整普通业务回信作兜底，省去对应步骤；无需普通回复则填 null",
         "inReplyTo": "原邮件的 Message-ID（可选，如果不填则默认回复当前这封邮件）",
         "reason": "简要说明为什么要发这封邮件"
@@ -1992,9 +2001,9 @@ ${influencerAgentBasePrompt}
 - 结合本封来信、历史、已有档案和收发记录，预判本封更新后哪些资料会齐全。集中补问、邀请、问拒绝原因写在完整正文落款之前，各只出现一次。
 - profile_questions：首次实质回复后，一次补问未回答的核心资料：合作账号、至少一种内容形式及起步价、偏好品类、长期排除（可明确无/按项目判断）、通常交付周期、近期可接单窗口、常住国家。已有账号直接使用。YouTube 红人已知频道、账号或可确认频道归属的公开视频时，绝不重复问 YouTube 主页；可选问还有哪些平台接受合作。只问未知项，允许跳过。首次补问绝不索取收件人姓名、地址、电话或其他寄样信息。
 - 寄样信息属于商务资料，使用单独的主档 shippingInfo 字段。仅明确确认合作、进入实体商品寄样阶段后才询问。常住地使用 confirmedResidenceCountry，已有则不问。常住地、近期窗口都属于核心商务资料。
-- mailbox_invite：只有至少一个已确认的合作平台账号和至少一种有对应平台、形式、明确可复用起步价的报价才邀请。其他核心资料可以继续补充，不影响邀请资格。只有一次；尚未发送或待审核才可拟邀约。自愿在主页挂 ${REPLY_HANDOFF_MAILBOX}，说明协助和品牌沟通、优先推荐适合机会，报价与接单本人确认。无需让品牌在来信注明账号。不要保证商单，不要求 Gmail 授权。
-- 一封有邀请也需要补问时，标为 mailbox_invite，仍只写一封正文，避免把邀请和多项资料一起堆给红人。无邀请的首次集中补问标为 profile_questions。被拦截时 fallbackBody 只含普通业务与合适的资料补问，绝不含邀请。若没有普通事项可回，fallbackBody 留空。
-- 红人明确接受此前已发送的邀请时标 accepted=true；明确拒绝才标 explicitDecline=true，有理由就以最短完整原文记为 declineReason。仅对没有给原因的明确拒绝，且未问过、未要求结束话题时，最多加一句可选反馈并标 decline_feedback。沉默、不确定或拒绝具体商单均不算拒绝挂邮箱。
+- gmail_trial_offer：仅在 gmailTrialEligible=true，且本轮档案已有平台账号和至少一种明确报价、当前商务事项已答完时，才自然询问是否想让 Bin 帮忙处理品牌合作邮件。结合对方刚提到的价格、偏好或档期，说明识别到新的品牌邀约时可在此线程提醒、拟草稿，默认等本人确认才发。只问试用意愿，不要求改主页邮箱，不含授权链接。红人有更紧急的问题或明确拒绝就省略。
+- 一封有邀请也需要补问时，标为 gmail_trial_offer，正文只问一次，fallbackBody 为省去邀请的普通业务回复。首次集中补问可标 profile_questions。
+- 明确拒绝后尊重对方，不再次询问。Gmail 试用意愿和授权链接由后端按实际线程处理，不自行宣称链接已发送。
 - 自动回复、仅确认收到、已要求停止联系、无合适机会、商单状态要求静默时，不生成这些步骤。邮件语言跟随红人。
 
 - updates 会被写入 tiktok_advertiser_agent_event，由后台 worker 落库；**stage 变更受状态机约束**，越权变更会被拦截，但报价/寄样/草稿/视频链接等字段仍可能写入。
@@ -2199,6 +2208,7 @@ ${CONTENT_BRIEF_PRE_APPROVAL_PROMPT_RULES}
       steps: businessProfileMailSteps,
       markdown: seedKnownPlatformProfiles(influencerRow?.businessProfileMarkdown, [influencerRow, ...platformIdentities].filter(Boolean)),
       profile: maintenance.profile,
+      gmailTrialEligible,
     });
     await applySystemQuoteResponses(decision, event, executions);
     await applyDecision(decision, event, executions);

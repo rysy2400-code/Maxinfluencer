@@ -18,16 +18,24 @@ function configure() {
   }
 }
 
+export async function previewGmailTrialOfferAllowed(event, influencerId) {
+  if (String(event.to_email || "").toLowerCase() !== "bin@binfluencer.xyz") return false;
+  configure();
+  const { gmailTrialOfferAllowed } = await import("../lib/gmail/trial-interest.js");
+  return gmailTrialOfferAllowed(event, influencerId);
+}
+
 export async function routePreviewGmailEvent(event) {
   if (String(event.to_email || "").toLowerCase() !== "bin@binfluencer.xyz") return false;
   configure();
-  const { gmailAccess, gmailAccountAllowed } = await import("../lib/gmail/client.js");
+  const { gmailAccess } = await import("../lib/gmail/client.js");
   const { handleBinGmailEvent } = await import("../lib/gmail/mailbox.js");
   const email = String(event.from_email || "").toLowerCase();
   const access = gmailAccess();
   const pinnedId = access.owners.get(email);
   const normalized = pinnedId ? { ...event, influencer_id: pinnedId } : event;
-  if (!gmailAccountAllowed(normalized.influencer_id, email, access)) return false;
+  const { handleGmailTrialResponse } = await import("../lib/gmail/trial-interest.js");
+  if (await handleGmailTrialResponse(normalized)) return true;
   const route = await handleBinGmailEvent(normalized);
   if (!route) return false;
   if (route !== true) {

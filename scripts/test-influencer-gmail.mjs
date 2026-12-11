@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { randomBytes } from "node:crypto";
 import { authorizationUrl, emailAddress, hash, gmailAccess, gmailAccountAllowed, gmailPreviewBinding, messageId, plainBody, seal, sendGmailReply, unseal } from "../lib/gmail/client.js";
+import { obviousTrialResponse, trialResponseText } from "../lib/gmail/trial-interest.js";
 import { composeSubject, draftMailKind, handleMailTool, selectReplyThread } from "../lib/gmail/tools.js";
 import { matchesInbound, nextDigest } from "../lib/gmail/automations.js";
 import { command, formatDraftNotice, formatSentReceipt, isGmailConnectionRequest, matchesGmailConversation, publicProfile, selectReferencedDraft } from "../lib/gmail/mailbox.js";
@@ -272,4 +273,15 @@ test("an explicit Gmail preview binding restricts both the mailbox and the creat
   assert.equal(gmailAccountAllowed("creator", "different@example.com", access), false);
   assert.equal(gmailAccountAllowed("other", "specific@example.com", access), false);
   assert.throws(() => gmailAccess({ INFLUENCER_GMAIL_PREVIEW_ACCOUNTS: '{"a":"same@example.com","b":"same@example.com"}' }));
+});
+
+test("Gmail trial consent distinguishes a natural yes, a refusal and a business reply", () => {
+  assert.equal(obviousTrialResponse("可以，发我链接"), "accepted");
+  assert.equal(obviousTrialResponse("Yes, please!"), "accepted");
+  assert.equal(obviousTrialResponse("Not now."), "deferred");
+  assert.equal(obviousTrialResponse("No thanks."), "declined");
+  assert.equal(obviousTrialResponse("Yes, the CapCut rate works."), null);
+  assert.equal(obviousTrialResponse("Does this need full inbox access?"), null);
+  assert.equal(trialResponseText("> Yes, please."), "");
+  assert.equal(trialResponseText("我要再想一下\n\n> You can say yes"), "我要再想一下");
 });
