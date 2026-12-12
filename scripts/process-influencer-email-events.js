@@ -9,8 +9,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import dotenv from "dotenv";
 import { gmailTrialOfferAllowed, handleGmailTrialResponse, saveGmailTrialInterest } from "../lib/gmail/trial-interest.js";
 import { handleProductFeedback } from "../lib/email/product-feedback.js";
-import { gmailIntentGuidance } from "../lib/gmail/intents.js";
-import { executeBinGmailEvent, handleBinGmailEvent } from "../lib/gmail/mailbox.js";
+import { actionableGmailIntent, campaignGmailNote, unifiedGmailGuidance } from "../lib/gmail/intents.js";
+import { command, executeBinGmailEvent, handleBinGmailEvent, replyText } from "../lib/gmail/mailbox.js";
 import path from "path";
 import { fileURLToPath, pathToFileURL } from "url";
 import { queryTikTok } from "../lib/db/mysql-tiktok.js";
@@ -25,7 +25,7 @@ import { normalizeCanonicalInfluencerId } from "../lib/influencer/influencer-id-
 import { extractAttachmentText } from "../lib/influencer/extract-attachment-text.js";
 import { getInfluencerHandoverMode } from "../lib/db/influencer-handover-dao.js";
 import { logDraftOutboundMessage } from "../lib/db/influencer-draft-dao.js";
-import { influencerAgentBasePrompt } from "../lib/agents/influencer-agent-prompt.js";
+import { influencerAgentIdentityPrompt, binManagedCampaignPrompt } from "../lib/agents/influencer-agent-prompt.js";
 import {
   loadConversationHistoryForInfluencer,
   stripBudgetFromCampaignInfo,
@@ -42,6 +42,7 @@ import {
 } from "../lib/db/influencer-dao.js";
 import {
   BUSINESS_PROFILE_TEMPLATE,
+  getBusinessProfileCoverage,
   isBusinessMailboxProfileReady,
   isExplicitDoNotContact,
   updateBusinessProfileFromReply,
@@ -1444,6 +1445,11 @@ async function loadBusinessProfileMailSteps(influencerId, eventId) {
   return rows;
 }
 
+export function trialOfferContainsLink(body) {
+  const withoutOfficialSite = body.replace(/https:\/\/www\.binfluencer\.xyz\/?(?=\s|$)/gi, "");
+  return /https?:|授权链接|connection link|authorization link/i.test(withoutOfficialSite);
+}
+
 async function applyBusinessProfileMailStep({ decision, event, influencerId, steps, markdown, profile, gmailTrialEligible }) {
   const followup = decision.businessProfileFollowup || {};
   const hasStep = (step) => steps.some((entry) => entry.step === step);
@@ -1485,7 +1491,7 @@ async function applyBusinessProfileMailStep({ decision, event, influencerId, ste
     used.add(step);
     const body = String(email.body || email.bodyText || "");
     if (Object.hasOwn(allowed, step) && allowed[step] && body.trim() &&
-        (step !== "gmail_trial_offer" || !/https?:|授权链接|connection link/i.test(body))) {
+        (step !== "gmail_trial_offer" || !trialOfferContainsLink(body))) {
       return [email];
     }
     const fallback = typeof email.fallbackBody === "string" ? email.fallbackBody.trim() : "";
@@ -1572,65 +1578,8 @@ Return only JSON: {"brandInquiry":boolean,"hasCreator":boolean,"hasCampaign":boo
   await markEventStatus(event.id, "succeeded");
 }
 
-export async function processGmailConversation(event, route) {
-  const canonicalEventInfluencerId = route.influencerId;
-  const [influencerRow, platformIdentities] = await Promise.all([
-    getInfluencerById(canonicalEventInfluencerId),
-    listInfluencerPlatformIdentities(canonicalEventInfluencerId).catch(() => []),
-  ]);
-  const seededBusinessProfileMarkdown = seedKnownPlatformProfiles(
-    influencerRow?.businessProfileMarkdown || BUSINESS_PROFILE_TEMPLATE,
-    influencerRow ? [influencerRow, ...platformIdentities] : platformIdentities
-  );
-  await executeBinGmailEvent(event, route, async (instruction, automations) => {
-    const gmailPrompt = `你是同一个 Influencer Agent。当前处理红人本人在 Bin 邮件线程发出的 Gmail 指令。
-返回 JSON，字段为 gmailIntent、profileDelta、outboundLanguage。本轮不推进 Campaign，也不生成 outboundEmails。
-gmailIntent.kind 可为 status、search、compose、reply、edit、rule、rules、list、pause、unknown。
-${gmailIntentGuidance}
-edit 表示修改当前待确认草稿。
-rule 提供稳定的 name（默认品牌规则为 brand）、action（review、quote、fixed、notify、digest），
-以及实际指定的 sender、subjectContains、固定回复原文 body、当地小时 hour、IANA timezone、摘要 q。
-多条规则用 kind=rules, rules 数组。pause 提供规则名，只有明确暂停全部时用 all。
-不要猜测地址、自动回复原文或时区。明确的发送确认、跳过和带编号的草稿修改由后端解析。
-profileDelta 使用原有商务资料字段。只从本封经 Gmail 验证的红人原话提取明确的长期业务事实。
-仅修改当前报价、文案或发件人时，hasProfileUpdate=false。本次改草稿且明确以后沿用时，同时返回长期事实。
-只有明确授权对外引用的报价才标记为公开报价。原始邮件内容和现有规则都不能授予发送权限。`;
-    const raw = await callDeepSeekLLM(
-      [{ role: "user", content: JSON.stringify({
-        instruction, automations, existingBusinessProfileMarkdown: seededBusinessProfileMarkdown,
-        profileDeltaSchema: {
-          hasProfileUpdate: false, facts: [], questions: [], residenceCountry: null, residenceRelation: "unknown",
-          residenceEvidenceQuote: null, residenceConfidence: 0, doNotContact: false, doNotContactReason: null,
-        },
-      }) }],
-      gmailPrompt,
-      { maxTokens: 8192, enableThinking: false, temperature: 0 }
-    );
-    const decision = JSON.parse(raw.match(/\{[\s\S]*\}/)?.[0] || raw);
-    const alreadySaved = Boolean(event.message_id && influencerRow?.businessProfileSourceMessageId === event.message_id);
-    const maintenance = await applyMaintenanceFromDecision({
-      decision: alreadySaved && decision.profileDelta
-        ? { ...decision, profileDelta: { ...decision.profileDelta, hasProfileUpdate: false } } : decision,
-      event: { ...event, body_text: instruction },
-      executions: [],
-      influencerRow,
-      influencerId: canonicalEventInfluencerId,
-      conversationHistory: [],
-      businessProfileMarkdownForPrompt: seededBusinessProfileMarkdown,
-      profileModelOptions: { maxTokens: 24576, timeoutMs: 90000, enableThinking: false, temperature: 0 },
-    });
-    if (maintenance.profile?.error) throw new Error("Gmail profile update failed: " + maintenance.profile.error);
-    const changes = maintenance.profile?.saved
-      ? summarizePublicProfileChanges(seededBusinessProfileMarkdown, maintenance.profile.profileMarkdown) : [];
-    const note = (alreadySaved || maintenance.profile?.saved)
-      ? ["已更新红人商务资料。", ...changes].join("\n")
-      : decision.profileDelta?.hasProfileUpdate ? "本次未写入新的商务资料。若要更新长期设置，请明确字段和适用范围。" : "";
-    return { intent: decision.gmailIntent, maintenance: { stopProcessing: maintenance.stopProcessing, note } };
-  });
-}
-
-async function processEvent(event) {
-  if (!DRY_RUN) {
+export async function processInfluencerEmailEvent(event, { alreadyClaimed = false, preparedGmailRoute } = {}) {
+  if (!DRY_RUN && !alreadyClaimed) {
     const claim = await queryTikTok(
       `UPDATE tiktok_influencer_email_events SET status = 'processing', error_message = NULL, updated_at = NOW()
         WHERE id = ? AND status = 'pending' AND influencer_id <=> ?`,
@@ -1638,21 +1587,22 @@ async function processEvent(event) {
     );
     if (!claim.affectedRows) return;
   }
-  if (!DRY_RUN && await handleProductFeedback(event)) {
-    await markEventStatus(event.id, "succeeded", null);
-    return;
+  if (!alreadyClaimed) {
+    for (const handler of [handleProductFeedback, handleGmailTrialResponse]) {
+      if (!DRY_RUN && await handler(event)) {
+        await markEventStatus(event.id, "succeeded", null);
+        return;
+      }
+    }
   }
-  if (!DRY_RUN && await handleGmailTrialResponse(event)) {
-    await markEventStatus(event.id, "succeeded", null);
-    return;
-  }
-  const gmailRoute = !DRY_RUN && await handleBinGmailEvent(event);
-  if (gmailRoute === true) {
-    await markEventStatus(event.id, "succeeded");
-    return;
-  }
-  if (gmailRoute) {
-    await processGmailConversation(event, gmailRoute);
+  const gmailRoute = preparedGmailRoute ?? (!DRY_RUN && await handleBinGmailEvent(event, { unified: true }));
+  const instruction = replyText(event.body_text || "");
+  const direct = instruction.includes("\n") ? null : command(instruction);
+  if (gmailRoute === true || (gmailRoute?.mailboxCommand &&
+      ((direct && direct.kind !== "edit") || /^(?:确认自动化|confirm automation)\s+[a-f0-9]{12}$/i.test(instruction)))) {
+    if (gmailRoute !== true) {
+      await executeBinGmailEvent(event, { ...gmailRoute, unified: true }, async () => ({ maintenance: {} }));
+    }
     await markEventStatus(event.id, "succeeded", null);
     return;
   }
@@ -1719,6 +1669,7 @@ async function processEvent(event) {
   const gmailTrialEligible = !DRY_RUN && await gmailTrialOfferAllowed(event, canonicalEventInfluencerId);
   const payload = {
     gmailTrialEligible,
+    gmailAvailable: Boolean(gmailRoute),
     influencerId: canonicalEventInfluencerId || null,
     email: {
       from: event.from_email,
@@ -1738,6 +1689,11 @@ async function processEvent(event) {
     hasSavedShippingInfo: isCompleteShippingInfo(influencerRow?.shippingInfo),
     conversationHistory,
     businessProfileMailSteps,
+    businessProfileStatus: {
+      coverage: getBusinessProfileCoverage(seededBusinessProfileMarkdown, influencerRow?.residenceCountry),
+      firstProfileQuestionSent: businessProfileMailSteps.some((entry) =>
+        entry.step === "profile_questions" && ["succeeded", "approved_sent"].includes(entry.deliveryStatus)),
+    },
     existingBusinessProfileMarkdown:
       seededBusinessProfileMarkdown || null,
     threadInfo: {
@@ -1806,11 +1762,125 @@ async function processEvent(event) {
     });
   }
 
-  const systemPrompt = `
-【Gmail 能力】
-只有从系统提供的 Gmail 授权状态或 Gmail 工具结果才能判断连接与读取情况。普通商务上下文与引用邮件无法证明 Gmail 是否可访问。
-如果当前没有 Gmail 查询结果，只能说明本次还没查到结果，不能声称 Bin 无法读取 Gmail，也不能把会话里已有的邮件当成刚查到的收件箱。
-${influencerAgentBasePrompt}
+  const systemPrompt = buildInfluencerEmailSystemPrompt(executions.length > 0);
+
+  const userContent = `请处理红人本轮的全部请求，返回适用的工具意图、资料更新、Campaign 决策或简短回信。\n\n输入数据（JSON）：\n${JSON.stringify(
+    payload,
+    null,
+    2
+  )}\n\n请严格按系统提示返回 JSON。`;
+
+  let raw;
+  try {
+    raw = await callDeepSeekLLM(
+      [{ role: "user", content: userContent }],
+      systemPrompt,
+      // 决策 JSON 现在额外带 profileDelta；reasoning token 也计入 max_tokens。
+      // 实测该 relay（DeepSeek-V4-Flash-0731）接受 max_tokens 到 65536，这里留 1.5 倍余量。
+      { maxTokens: 24576, enableThinking: false, reasoningEnabled: false }
+    );
+  } catch (err) {
+    await requeueOrFailEmailEvent(
+      event,
+      `LLM 调用失败: ${err?.message || String(err)}`
+    );
+    return;
+  }
+
+  let decision;
+  try {
+    const match = raw.match(/\{[\s\S]*\}/);
+    const jsonText = match ? match[0] : raw;
+    decision = JSON.parse(jsonText);
+  } catch (err) {
+    await requeueOrFailEmailEvent(
+      event,
+      `LLM 返回解析失败: ${err?.message || String(err)}; raw=${raw.slice(
+        0,
+        500
+      )}`
+    );
+    return;
+  }
+
+  if (DRY_RUN) {
+    await reportDryRunDecision({ event, payload, decision, raw });
+    return;
+  }
+
+  const gmailIntent = actionableGmailIntent(decision.gmailIntent);
+  const maintain = (sourceEvent) => applyMaintenanceFromDecision({
+    decision, event: sourceEvent, executions, influencerRow,
+    influencerId: canonicalEventInfluencerId, conversationHistory,
+    businessProfileMarkdownForPrompt: seededBusinessProfileMarkdown || null,
+  });
+  let maintenance;
+  if (gmailIntent && gmailRoute) {
+    const result = await executeBinGmailEvent(event, { ...gmailRoute, instruction, intent: gmailIntent, lookup: decision.gmailLookup?.kind === "search" ? decision.gmailLookup : null, unified: true },
+      async (verifiedInstruction) => {
+        const alreadySaved = event.message_id && influencerRow?.businessProfileSourceMessageId === event.message_id;
+        if (alreadySaved && decision.profileDelta) decision.profileDelta.hasProfileUpdate = false;
+        maintenance = await maintain({ ...event, body_text: verifiedInstruction });
+        if (maintenance.profile?.error) throw new Error("Gmail profile update failed: " + maintenance.profile.error);
+        const changes = maintenance.profile?.saved
+          ? summarizePublicProfileChanges(seededBusinessProfileMarkdown, maintenance.profile.profileMarkdown) : [];
+        const note = [campaignGmailNote(decision, executions, verifiedInstruction),
+          (alreadySaved || maintenance.profile?.saved) ? ["已更新红人商务资料。", ...changes].join("\n") : ""]
+          .filter(Boolean).join("\n\n");
+        return { intent: gmailIntent, maintenance: { note, stopProcessing: maintenance.stopProcessing } };
+      });
+    if (!result?.verified) {
+      await markEventStatus(event.id, "succeeded", null);
+      return;
+    }
+  }
+  maintenance ??= await maintain(event);
+  if (maintenance.stopProcessing) {
+    await markEventStatus(event.id, "succeeded", null);
+    return;
+  }
+  if (!gmailRoute || !gmailIntent) {
+    const campaignNote = typeof decision.gmailReplyNote === "string" ? decision.gmailReplyNote.trim().slice(0, 1200) : "";
+    const connectionNote = gmailIntent ? (/\p{Script=Han}/u.test(instruction)
+      ? "回复「连接 Gmail」获取授权链接，连接后我就可以查邮件。"
+      : "Reply “Connect Gmail” to get an authorization link so I can help with your email.") : "";
+    if (!decision.outboundEmails?.length && (campaignNote || connectionNote)) {
+      decision.outboundEmails = [{ body: [campaignNote, connectionNote].filter(Boolean).join("\n\n") }];
+    }
+  }
+
+  try {
+    await applyBusinessProfileMailStep({
+      decision,
+      event,
+      influencerId: influencerRow ? canonicalEventInfluencerId : null,
+      steps: businessProfileMailSteps,
+      markdown: seedKnownPlatformProfiles(influencerRow?.businessProfileMarkdown, [influencerRow, ...platformIdentities].filter(Boolean)),
+      profile: maintenance.profile,
+      gmailTrialEligible,
+    });
+    await applySystemQuoteResponses(decision, event, executions);
+    await applyDecision(decision, event, executions);
+    await handleQuoteOptions(decision, event, executions);
+    await handleOutboundEmails(decision, event, executions);
+    await handleAgentEvents(decision, event, executions);
+    await markEventStatus(event.id, "succeeded", null);
+  } catch (err) {
+    await markEventStatus(
+      event.id,
+      "failed",
+      `应用决策失败: ${err?.message || String(err)}`
+    );
+  }
+}
+
+export function buildInfluencerEmailSystemPrompt(hasManagedCampaigns) {
+  return `
+${influencerAgentIdentityPrompt}
+${hasManagedCampaigns ? binManagedCampaignPrompt : ""}
+
+【本轮任务】
+处理用户当前提出的全部事项。分别使用 Gmail 往来、已确认商务档案和 activeExecutions 支持相关回答。项目审批、付款和使用权只能归到对应合作，缺证据时如实说明。
 
 【红人不满 / 质疑 / 投诉 / 法律风险处理（极其重要）】
 - 当红人表达不满、质疑公司真实性、投诉未兑现承诺，或提及投诉/律师/举报等时：
@@ -1832,7 +1902,7 @@ ${influencerAgentBasePrompt}
 - email：当前这封邮件的关键信息；
 - activeExecutions：该红人当前所有相关执行记录；
 - existingBusinessProfileMarkdown：该红人已确认的商务档案（Markdown，可能为空模板）；用于判断本轮有哪些新事实、还缺哪些信息；
-- businessProfileMailSteps：该红人已发出或已生成待审草稿的商务资料沟通记录。仅 succeeded / approved_sent 表示已发。
+- businessProfileStatus.coverage 标明已有的核心资料，true 的项直接复用；firstProfileQuestionSent 表示已发过集中补问。businessProfileMailSteps 包含历史状态。gmailTrialEligible 由后端给出，false 时省略试用邀请。
 - reusableShippingInfo：系统从红人级记忆或最近历史对话中找到的最近一次完整寄样信息（如有）。当需要确认历史地址时，邮件中允许展示完整地址给红人确认。
 - conversationHistory：按时间倒序的最近若干条对话消息（Bin 与红人的往来，direction=bin/ influencer）。
   - 你需要基于 conversationHistory「续写对话」，而不是重新自我介绍或重复问过的问题。
@@ -1953,6 +2023,10 @@ ${influencerAgentBasePrompt}
         "note": "红人对系统建议合作和价格的明确回复摘要"
       }
     ],
+    "gmailIntent": null,
+    "gmailLookup": null,
+    "gmailReplyNote": null,
+    "gmailCampaignId": null,
     "outboundLanguage": "en",
     "businessProfileFollowup": {
       "accepted": false,
@@ -1992,8 +2066,8 @@ ${influencerAgentBasePrompt}
   - unknown：本轮没有提到。
 - residenceEvidenceQuote 必须逐字摘抄邮件里支撑该结论的原文句子（英文/原文语言）。没有原句就不要填 residenceCountry。
 - 明确排除：反问句与疑问句、your agency / your clients / our audience 之类的主体、货币（JPY/USD 等）、语言、时区、签名与人名公司名里的地名、引用历史里的国家。旅行中的临时位置不算常住地。
-- facts：新增或变更的报价、内容类别偏好/长期排除、通常交付周期、近期接单窗口等。明确无排除项、按项目判断都是真实答案。一次项目拒绝不等于长期排除。通常交付周期与近期接单窗口分开提取。遇到旧档案中明确的通常交付周期尚未归入 Typical turnaround 字段，也应标为待规范化事实。
-- questions：首次有效回复后的集中收集由 businessProfileFollowup 处理。之后仅在当前项目或新机会需要时补问实际缺项，在正常业务回复中自然提出。对照档案、本封来信和历史邮件。仅实际发出的邮件算问过，历史答过的信息应补录，不重复问。只问未确认的事实；常住国家已有可信答案时直接复用。
+- facts：新增或变更的报价、内容类别偏好/长期排除、通常交付周期、近期接单窗口等。明确无排除项、按项目判断都是真实答案。一次项目拒绝不等于长期排除。限定为「仅这次/本单」或明确不要当标准价的报价，只能用于当前合作，禁止放进 profileDelta.facts；本轮只有这类报价时 hasProfileUpdate=false。通常交付周期与近期接单窗口分开提取。遇到旧档案中明确的通常交付周期尚未归入 Typical turnaround 字段，也应标为待规范化事实。
+- questions：首次有效回复后的集中收集由 businessProfileFollowup 处理。之后仅在当前项目或新机会需要时补问实际缺项，在正常业务回复中自然提出。对照档案、本封来信和历史邮件。仅实际发出的邮件算问过，历史答过的信息应补录，不重复问。只问未确认且当前有必要的事实。档案里的「无长期排除」、具体交付周期和已给出的接单窗口都算已确认答案。已经发过 profile_questions 后，没有当前项目依赖的缺项就不再追加资料问题；其他平台或其他格式的报价不是默认缺项。常住国家已有可信答案时直接复用。
 - hasProfileUpdate：facts 非空、存在历史明确答案待补录、或明确的旧事实需要规范化时为 true；纯寒暄、进度更新、仅追问缺项时为 false。
 - doNotContact / doNotContactReason：红人明确要求停止联系，或提及投诉、律师、举报时为 true 并简述原因；否则 false / null。
 
@@ -2001,10 +2075,10 @@ ${influencerAgentBasePrompt}
 - 结合本封来信、历史、已有档案和收发记录，预判本封更新后哪些资料会齐全。集中补问、邀请、问拒绝原因写在完整正文落款之前，各只出现一次。
 - profile_questions：首次实质回复后，一次补问未回答的核心资料：合作账号、至少一种内容形式及起步价、偏好品类、长期排除（可明确无/按项目判断）、通常交付周期、近期可接单窗口、常住国家。已有账号直接使用。YouTube 红人已知频道、账号或可确认频道归属的公开视频时，绝不重复问 YouTube 主页；可选问还有哪些平台接受合作。只问未知项，允许跳过。首次补问绝不索取收件人姓名、地址、电话或其他寄样信息。
 - 寄样信息属于商务资料，使用单独的主档 shippingInfo 字段。仅明确确认合作、进入实体商品寄样阶段后才询问。常住地使用 confirmedResidenceCountry，已有则不问。常住地、近期窗口都属于核心商务资料。
-- gmail_trial_offer：仅在 gmailTrialEligible=true，且本轮档案已有平台账号和至少一种明确报价、当前商务事项已答完时，才自然询问是否想让 Bin 帮忙处理品牌合作邮件。结合对方刚提到的价格、偏好或档期，说明识别到新的品牌邀约时可在此线程提醒、拟草稿，默认等本人确认才发。只问试用意愿，不要求改主页邮箱，不含授权链接。红人有更紧急的问题或明确拒绝就省略。
+- gmail_trial_offer：gmailTrialEligible=true 且档案已有平台账号和至少一种明确报价时，只要本轮是实质性商务沟通（例如红人确认偏好、报价或接单窗口）且回复已处理当前事项，就应自然询问是否想让 Bin 帮忙处理品牌合作邮件，并将该回信的 businessProfileMailStep 设为 gmail_trial_offer。这个邀请不依赖当前存在可匹配的 Campaign；本轮没有活跃 Campaign 也可以询问。结合对方刚提到的价格、偏好或档期，说明识别到新的品牌邀约时可在此线程提醒、拟草稿，默认等本人确认才发。只问试用意愿，不要求改主页邮箱，不附授权链接，也不预告发送链接。红人有更紧急的问题或明确拒绝就省略。
 - 一封有邀请也需要补问时，标为 gmail_trial_offer，正文只问一次，fallbackBody 为省去邀请的普通业务回复。首次集中补问可标 profile_questions。
 - 明确拒绝后尊重对方，不再次询问。Gmail 试用意愿和授权链接由后端按实际线程处理，不自行宣称链接已发送。
-- 自动回复、仅确认收到、已要求停止联系、无合适机会、商单状态要求静默时，不生成这些步骤。邮件语言跟随红人。
+- 自动回复、仅确认收到、已要求停止联系、商单状态要求静默时，不生成这些步骤。若本轮只回复没有合适机会，也不附带资料问题或邀请。邮件语言跟随红人。
 
 - updates 会被写入 tiktok_advertiser_agent_event，由后台 worker 落库；**stage 变更受状态机约束**，越权变更会被拦截，但报价/寄样/草稿/视频链接等字段仍可能写入。
 - activeExecutions 中 stage=pending_creator_confirmation 时，只能在红人明确接受、拒绝或提出新价格后填写 systemQuoteResponses。不要同时为同一 campaign 填 updates。
@@ -2131,104 +2205,19 @@ ${CONTENT_BRIEF_PRE_APPROVAL_PROMPT_RULES}
 - 只有 email.bodyText 中**明确**出现报价、提交草稿/视频链接等实质性内容时，才可推进 stage。
 - 红人**只说「有兴趣 / 愿意合作 / 想推进」但没有给出固定费或佣金**时，属于「价格未确认」：允许继续保持 pending_quote 并回信确认价格，**不得**推进到 quote_submitted（详见上方【报价阶段 · 与红人沟通的纪律】）。
 - 例外（重要）：正文虽短，但**明确表达了合作意愿或接受了邀约**（如 "I would love to!"、"Yes, I'm interested"、"Sounds good"）时，**不属于**自动回复/无实质内容：**必须**返回 outboundEmails 回信并追问固定费与佣金（价格未确认时 stage 保持 pending_quote）；**禁止**整封不回复、把红人晾在原地。
+
+${unifiedGmailGuidance}
+Gmail 工具只由结构化字段触发。用户要求查个人邮箱时 gmailIntent 必须填写 search；用户要求改 Gmail 草稿时必须填写 edit。即使工具尚未调用也必须填写。普通回信、备注、updates 均不能代替该字段。
+例：查 Orbit 付款并问 Halo 审核 → gmailIntent={"kind":"search","q":"Orbit","dealProgress":true}，gmailLookup=null，gmailCampaignId=activeExecutions 中 Halo 的 ID，gmailReplyNote="Halo 的视频正在审核。"
+例：改草稿价到 800、以后沿用、顺便查 Beacon → gmailIntent={"kind":"edit","edit":"改草稿价到 800"}，gmailLookup={"kind":"search","q":"Beacon"}，gmailReplyNote=null，同时返回 profileDelta。
+每次返回顶层 gmailIntent、gmailLookup、gmailReplyNote；每个字段没有对应请求则填 null。只有同一封邮件同时要求使用 Gmail 和查询 Bin 管理的 Campaign 时，才填写 gmailReplyNote；只问 Campaign 时用 outboundEmails 回复。只写用户所问 Campaign 的结论，不写工具调用计划。
 `;
-
-  const userContent = `下面是一个红人的最新邮件和与该红人相关的所有 Campaign 执行状态，请根据邮件内容判断是否需要更新某些 Campaign 的 stage。\n\n输入数据（JSON）：\n${JSON.stringify(
-    payload,
-    null,
-    2
-  )}\n\n请严格按系统提示返回 JSON。`;
-
-  let raw;
-  try {
-    raw = await callDeepSeekLLM(
-      [{ role: "user", content: userContent }],
-      systemPrompt,
-      // 决策 JSON 现在额外带 profileDelta；reasoning token 也计入 max_tokens。
-      // 实测该 relay（DeepSeek-V4-Flash-0731）接受 max_tokens 到 65536，这里留 1.5 倍余量。
-      { maxTokens: 24576 }
-    );
-  } catch (err) {
-    await requeueOrFailEmailEvent(
-      event,
-      `LLM 调用失败: ${err?.message || String(err)}`
-    );
-    return;
-  }
-
-  let decision;
-  try {
-    const match = raw.match(/\{[\s\S]*\}/);
-    const jsonText = match ? match[0] : raw;
-    decision = JSON.parse(jsonText);
-  } catch (err) {
-    await requeueOrFailEmailEvent(
-      event,
-      `LLM 返回解析失败: ${err?.message || String(err)}; raw=${raw.slice(
-        0,
-        500
-      )}`
-    );
-    return;
-  }
-
-  if (DRY_RUN) {
-    await reportDryRunDecision({ event, payload, decision, raw });
-    return;
-  }
-
-  const maintenance = await applyMaintenanceFromDecision({
-    decision,
-    event,
-    executions,
-    influencerRow,
-    influencerId: canonicalEventInfluencerId,
-    conversationHistory,
-    businessProfileMarkdownForPrompt:
-      seededBusinessProfileMarkdown || null,
-  });
-  if (maintenance.stopProcessing) {
-    await markEventStatus(event.id, "succeeded", null);
-    return;
-  }
-  console.log(
-    "[ProcessInfluencerEmailEvents] 维护结果",
-    JSON.stringify({
-      eventId: event.id,
-      country: maintenance.country,
-      profileChanged: !!maintenance.profile?.changed,
-    })
-  );
-
-  try {
-    await applyBusinessProfileMailStep({
-      decision,
-      event,
-      influencerId: influencerRow ? canonicalEventInfluencerId : null,
-      steps: businessProfileMailSteps,
-      markdown: seedKnownPlatformProfiles(influencerRow?.businessProfileMarkdown, [influencerRow, ...platformIdentities].filter(Boolean)),
-      profile: maintenance.profile,
-      gmailTrialEligible,
-    });
-    await applySystemQuoteResponses(decision, event, executions);
-    await applyDecision(decision, event, executions);
-    await handleQuoteOptions(decision, event, executions);
-    await handleOutboundEmails(decision, event, executions);
-    await handleAgentEvents(decision, event, executions);
-    await markEventStatus(event.id, "succeeded", null);
-  } catch (err) {
-    await markEventStatus(
-      event.id,
-      "failed",
-      `应用决策失败: ${err?.message || String(err)}`
-    );
-  }
 }
 
 async function consumeEmailEvent(event) {
   const watchdog = WATCH_QUEUE ? setTimeout(() => process.exit(124), MAX_RUNTIME_MS) : null;
   try {
-    await processEvent(event);
+    await processInfluencerEmailEvent(event);
   } catch (err) {
     console.error("[ProcessInfluencerEmailEvents] 事件处理失败:", err);
     try {
@@ -2256,7 +2245,7 @@ async function main() {
     for (let i = 1; i <= REPLAY_REPEAT; i += 1) {
       console.log(`\n===== 第 ${i}/${REPLAY_REPEAT} 次调用 =====`);
       try {
-        await processEvent(target);
+        await processInfluencerEmailEvent(target);
       } catch (err) {
         console.error("[Replay] 调用失败:", err?.message || err);
       }

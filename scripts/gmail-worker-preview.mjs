@@ -36,13 +36,12 @@ export async function routePreviewGmailEvent(event) {
   const normalized = pinnedId ? { ...event, influencer_id: pinnedId } : event;
   const { handleGmailTrialResponse } = await import("../lib/gmail/trial-interest.js");
   if (await handleGmailTrialResponse(normalized)) return true;
-  const route = await handleBinGmailEvent(normalized);
-  if (!route) return false;
-  if (route !== true) {
-    const { processGmailConversation } = await import("./process-influencer-email-events.js");
-    await processGmailConversation(normalized, route);
-  }
-  return true;
+  const route = await handleBinGmailEvent(normalized, { unified: true });
+  if (route === true) return true;
+  if (!normalized.influencer_id) return false;
+  const { processInfluencerEmailEvent } = await import("./process-influencer-email-events.js");
+  await processInfluencerEmailEvent(normalized, { alreadyClaimed: true, preparedGmailRoute: route });
+  return { finalized: true };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

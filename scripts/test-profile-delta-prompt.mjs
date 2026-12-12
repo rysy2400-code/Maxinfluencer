@@ -67,7 +67,7 @@ for (const c of CASES) {
       },
     ],
     systemPrompt,
-    { maxTokens: 4000, timeoutMs: 90_000 }
+    { maxTokens: 4000, timeoutMs: 90_000, enableThinking: false, reasoningEnabled: false, temperature: 0 }
   );
   const match = String(raw).match(/\{[\s\S]*\}/);
   const delta = match ? JSON.parse(match[0]) : null;

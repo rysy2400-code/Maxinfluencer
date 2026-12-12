@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { seedKnownPlatformProfiles } from "../lib/influencer/business-profile-platform-identity.js";
 import {
   BUSINESS_PROFILE_TEMPLATE,
+  getBusinessProfileCoverage,
   isBusinessMailboxProfileReady,
   isExplicitDoNotContact,
   isWithinBusinessProfileWindow,
@@ -39,3 +40,23 @@ assert.equal(isBusinessMailboxProfileReady(ready.replace("| 60–90s integration
 assert.equal(isBusinessMailboxProfileReady(ready.replace("YouTube: @creator", "YouTube: Not active")), false);
 
 console.log("Influencer business profile tests passed.");
+
+const covered = getBusinessProfileCoverage(ready
+  .replace("## Excluded Categories\n\n- Unknown", "## Excluded Categories\n\n- None confirmed")
+  .replace("Typical turnaround: Unknown", "Typical turnaround: 10 days"), "CA");
+assert.equal(covered.platform, true);
+assert.equal(covered.rate, true);
+assert.equal(covered.excludedCategories, true);
+assert.equal(covered.turnaround, true);
+assert.equal(covered.bookingWindow, false);
+assert.equal(covered.residenceCountry, true);
+
+const { buildInfluencerEmailSystemPrompt, trialOfferContainsLink } = await import("./process-influencer-email-events.js");
+assert.equal(trialOfferContainsLink("Would you like to try?\nhttps://www.binfluencer.xyz"), false);
+assert.equal(trialOfferContainsLink("Visit https://www.binfluencer.xyz/api/influencers/gmail/connect"), true);
+assert.equal(trialOfferContainsLink("I'll send an authorization link"), true);
+
+const externalOnlyPrompt = buildInfluencerEmailSystemPrompt(false);
+assert.doesNotMatch(externalOnlyPrompt, /视频上线后 2 周内付款/);
+assert.match(buildInfluencerEmailSystemPrompt(true), /视频上线后 2 周内付款/);
+assert.equal(externalOnlyPrompt.match(/【本轮能力选择】/g)?.length, 1);

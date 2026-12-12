@@ -48,6 +48,7 @@
     "ioredis": "^5.4.1",
     "jose": "^5.9.6",
     "langchain": "^0.3.0",
+    "mammoth": "1.12.0",
     "mysql2": "^3.6.5",
     "next": "14.2.5",
     "nodemailer": "^6.9.15",

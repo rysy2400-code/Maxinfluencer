@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { randomBytes } from "node:crypto";
 import { authorizationUrl, emailAddress, hash, gmailAccess, gmailAccountAllowed, gmailPreviewBinding, messageId, plainBody, seal, sendGmailReply, unseal } from "../lib/gmail/client.js";
-import { obviousTrialResponse, trialResponseText } from "../lib/gmail/trial-interest.js";
+import { obviousTrialResponse, trialDeclineReply, trialResponseText } from "../lib/gmail/trial-interest.js";
 import { composeSubject, draftMailKind, handleMailTool, selectReplyThread } from "../lib/gmail/tools.js";
 import { matchesInbound, nextDigest } from "../lib/gmail/automations.js";
 import { command, formatDraftNotice, formatSentReceipt, isGmailConnectionRequest, matchesGmailConversation, publicProfile, selectReferencedDraft } from "../lib/gmail/mailbox.js";
@@ -335,4 +335,87 @@ test("deal summaries retry truncated and incomplete answers without exposing evi
   assert.match(answer, /待确认.*付款：未找到确认记录.*\$300/);
   assert.match(answer, /建议.*先问广告从哪天开始/);
   assert.doesNotMatch(answer, /old-offer|proposal|@example.com|https?:/);
+});
+
+test("unified decision accepts a mailbox tool alongside profile and campaign decisions", async () => {
+  const { actionableGmailIntent, campaignGmailNote, unifiedGmailGuidance } = await import("../lib/gmail/intents.js");
+  const decision = {
+    gmailIntent: { kind: "edit", edit: "把草稿改成 2,000 美元" },
+    gmailLookup: { kind: "search", q: "Northstar", dealProgress: true },
+    profileDelta: { hasProfileUpdate: true, facts: ["TikTok: USD 2,000"] },
+    gmailReplyNote: "Northstar 的视频草稿正在审核。",
+    gmailCampaignId: "northstar",
+  };
+  assert.strictEqual(actionableGmailIntent(decision.gmailIntent), decision.gmailIntent);
+  assert.equal(actionableGmailIntent({ kind: "approve" }), null);
+  assert.equal(actionableGmailIntent({ kind: "disconnect" }), null);
+  assert.match(unifiedGmailGuidance, /gmailLookup/);
+  assert.match(unifiedGmailGuidance, /profileDelta/);
+  assert.equal(campaignGmailNote(decision, [{ campaignId: "northstar" }], "Northstar 进度？"), decision.gmailReplyNote);
+  assert.equal(campaignGmailNote(decision, [{ campaignId: "northstar" }], "给我改草稿并查 CapCut"), "");
+});
+
+test("unified research reads a referenced thread and its attachment on demand", async (t) => {
+  const values = { CLIENT_ID: "id", CLIENT_SECRET: "secret", ORIGIN: "https://example.com",
+    KEY: Buffer.alloc(32).toString("base64"), MODEL_URL: "https://example.com/model",
+    MODEL_KEY: "test", MODEL: "test" };
+  for (const [key, value] of Object.entries(values)) {
+    const name = "INFLUENCER_GMAIL_" + key;
+    const previous = process.env[name];
+    process.env[name] = value;
+    t.after(() => previous === undefined ? delete process.env[name] : process.env[name] = previous);
+  }
+  const encoded = (text) => Buffer.from(text).toString("base64url");
+  const { default: JSZip } = await import("jszip");
+  const attachment = new JSZip();
+  attachment.file("[Content_Types].xml", '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>');
+  attachment.file("_rels/.rels", '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>');
+  attachment.file("word/document.xml", '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Payment by bank transfer, 30 days after delivery.</w:t></w:r></w:p></w:body></w:document>');
+  const bytes = await attachment.generateAsync({ type: "nodebuffer" });
+  const mail = { id: "offer", labelIds: ["INBOX"], payload: {
+    mimeType: "multipart/mixed", headers: [
+      { name: "From", value: "brand@example.com" }, { name: "To", value: "creator@example.com" },
+      { name: "Subject", value: "Northstar partnership" },
+    ], parts: [
+      { mimeType: "text/plain", body: { data: encoded("The contract attachment contains the payment schedule.") } },
+      { mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", filename: "terms.docx", body: { size: bytes.length, attachmentId: "contract" } },
+    ],
+  } };
+  const paths = [];
+  t.mock.method(globalThis, "fetch", async (target, options) => {
+    const url = new URL(target);
+    paths.push(url.pathname);
+    if (url.pathname.endsWith("/threads/original")) return Response.json({ id: "original", messages: [mail] });
+    if (url.pathname.endsWith("/attachments/contract")) {
+      return Response.json({ data: bytes.toString("base64url") });
+    }
+    assert.equal(url.pathname, "/model");
+    const input = JSON.parse(JSON.parse(options.body).messages[1].content);
+    assert.deepEqual(input.records[0].files, ["terms.docx"]);
+    if (input.results.length) {
+      assert.match(input.results[0].text, /bank transfer, 30 days/);
+    }
+    const result = input.results.length ? { answer: "合同提议交付后 30 天内银行转账，未找到确认记录。" }
+      : { read: [{ id: "offer", kind: "attachment", index: 0 }, { id: "unrelated", kind: "attachment", index: 0 }] };
+    return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(result) } }] });
+  });
+  const answer = await handleMailTool("token", { email: "creator@example.com" }, {},
+    { kind: "search", dealProgress: true, preferredThread: "original", unified: true }, "这个合作的付款方式和时间是什么？");
+  assert.match(answer, /30 天内银行转账，未找到确认记录/);
+  assert.deepEqual(paths, ["/gmail/v1/users/me/threads/original", "/model",
+    "/gmail/v1/users/me/messages/offer/attachments/contract", "/model"]);
+});
+
+test("public document reader rejects local destinations before connecting", async () => {
+  const { readPublicDocument } = await import("../lib/gmail/research.js");
+  await assert.rejects(readPublicDocument("https://127.0.0.1/brief.pdf"), /URL unavailable/);
+  await assert.rejects(readPublicDocument("http://example.com/brief.pdf"), /URL unavailable/);
+  await assert.rejects(readPublicDocument("https://example.com:444/brief.pdf"), /URL unavailable/);
+});
+
+test("a plain Gmail trial refusal gets one optional question and a firm refusal is respected", () => {
+  assert.match(trialDeclineReply("不用了", false), /为什么/);
+  assert.equal(trialDeclineReply("不用了", true), "明白。");
+  assert.equal(trialDeclineReply("不要再问", false), "明白。");
+  assert.equal(trialDeclineReply("不用了，我自己管理邮箱", false), "明白。");
 });
