@@ -285,3 +285,54 @@ test("Gmail trial consent distinguishes a natural yes, a refusal and a business 
   assert.equal(trialResponseText("> Yes, please."), "");
   assert.equal(trialResponseText("我要再想一下\n\n> You can say yes"), "我要再想一下");
 });
+
+test("deal summaries retry truncated and incomplete answers without exposing evidence", async (t) => {
+  const { summarizeDealProgress } = await import("../lib/gmail/deal-progress.js");
+  const env = {
+    CLIENT_ID: "id", CLIENT_SECRET: "secret", ORIGIN: "https://example.com",
+    KEY: Buffer.alloc(32).toString("base64"), MODEL_URL: "https://example.com/model",
+    MODEL_KEY: "test", MODEL: "test",
+  };
+  for (const [key, value] of Object.entries(env)) {
+    const name = "INFLUENCER_GMAIL_" + key;
+    const previous = process.env[name];
+    process.env[name] = value;
+    t.after(() => previous === undefined ? delete process.env[name] : process.env[name] = previous);
+  }
+  const make = (id, from, label, text) => ({
+    id, labelIds: [label], payload: { mimeType: "text/plain", headers: [{ name: "From", value: from }],
+      body: { data: Buffer.from(text).toString("base64url") } },
+  });
+  const owner = "owner@example.com";
+  const offer = "We agree to USD 1,500 for one dedicated video.";
+  const accepted = "I confirm USD 1,500 and one dedicated video.";
+  const proposed = "Can we add 30 days of paid ads for USD 300?";
+  const thread = { messages: [
+    make("old-offer", "client@example.com", "INBOX", offer),
+    make("old-acceptance", owner, "SENT", accepted),
+    ...Array.from({ length: 26 }, (_, i) => make("routine" + i, "client@example.com", "INBOX", "Thanks for your note.")),
+    make("proposal", "client@example.com", "INBOX", proposed),
+  ] };
+  let calls = 0;
+  const rate = { field: "rate", state: "confirmed", summary: "$1,500",
+    evidence: [{ id: "old-offer", quote: offer }, { id: "old-acceptance", quote: accepted }] };
+  t.mock.method(globalThis, "fetch", async (_, options) => {
+    const data = JSON.parse(JSON.parse(options.body).messages[1].content);
+    assert.ok(data.evidence.some((mail) => mail.id === "old-acceptance" && mail.owner));
+    const response = (content, finish_reason = "stop") => Response.json({ choices: [{ finish_reason, message: { content } }] });
+    calls++;
+    if (calls === 1) return response('{"terms":[', "length");
+    if (calls === 2) return response(JSON.stringify({ terms: [rate], suggestion: "" }));
+    return response(JSON.stringify({ terms: [
+      rate, { field: "payment", state: "missing" },
+      { field: "rights", state: "pending", summary: "品牌提出 $300，未找到你的确认记录", evidence: [{ id: "proposal", quote: proposed }] },
+      { ...rate, field: "deliverables", summary: "1 条专门视频" },
+    ], suggestion: "先问广告从哪天开始。" }));
+  });
+  const answer = await summarizeDealProgress(thread, owner, "CapCut 合作谈到哪一步？", true);
+  assert.equal(calls, 3);
+  assert.match(answer, /已确认.*\$1,500.*1 条专门视频/);
+  assert.match(answer, /待确认.*付款：未找到确认记录.*\$300/);
+  assert.match(answer, /建议.*先问广告从哪天开始/);
+  assert.doesNotMatch(answer, /old-offer|proposal|@example.com|https?:/);
+});
