@@ -419,3 +419,227 @@ test("a plain Gmail trial refusal gets one optional question and a firm refusal 
   assert.equal(trialDeclineReply("不要再问", false), "明白。");
   assert.equal(trialDeclineReply("不用了，我自己管理邮箱", false), "明白。");
 });
+
+test("creator signatures come from sent mail and never leave a name placeholder", async () => {
+  const { creatorSignature, signedName, withCreatorSignature } = await import("../lib/gmail/signature.js");
+  const signed = "Could you send the brief?\n\nBest regards,\nTerry\nAI Learning Studio";
+  const signature = "Terry\nAI Learning Studio";
+  assert.equal(signedName(signed + "\n\nOn Tue, Alex wrote:\n> Best,\n> Alex"), signature);
+  assert.equal(signedName("Thanks,\n[Your name]"), "");
+  assert.equal(signedName("Regards,\nTerry\nterry@example.com"), "");
+  const mail = (from, to, label, text, internalDate) => ({ labelIds: [label], internalDate, payload: {
+    mimeType: "text/plain", body: { data: Buffer.from(text).toString("base64url") },
+    headers: [{ name: "From", value: from }, { name: "To", value: to }],
+  } });
+  assert.equal(await creatorSignature("test", "creator@example.com", [
+    mail("brand@example.com", "creator@example.com", "INBOX", "Question\nBest,\nAlex", "40"),
+    mail("creator@example.com", "bin@binfluencer.xyz", "SENT", "Check this\nBest,\nDifferent Name", "30"),
+    mail("creator@example.com", "brand@example.com", "SENT", signed, "20"),
+  ]), signature);
+  assert.equal(withCreatorSignature("Can you confirm the dates?\n\nBest,\n[Your name]", signature),
+    "Can you confirm the dates?\n\nBest,\nTerry\nAI Learning Studio");
+  assert.equal(withCreatorSignature("Could you send the brief?\n\nSincerely,\n[Your Name]", ""), "Could you send the brief?");
+});
+
+test("daily brand follow-ups paginate, preserve projects and reuse drafts on retry", async (t) => {
+  const { prepareDailyBrandFollowups, localDayBounds, batchThreadKey, isBatchTimezoneAnswer, requestedLookbackDays } =
+    await import("../lib/gmail/batch-followups.js");
+  const { isDailyBrandFollowupRequest } = await import("../lib/gmail/intents.js");
+  const { default: pool } = await import("../lib/db/mysql-tiktok.js");
+  const env = { CLIENT_ID: "id", CLIENT_SECRET: "secret", ORIGIN: "https://example.com",
+    KEY: Buffer.alloc(32).toString("base64"), MODEL_URL: "https://example.com/model", MODEL_KEY: "test", MODEL: "test" };
+  for (const [key, value] of Object.entries(env)) {
+    const name = "INFLUENCER_GMAIL_" + key;
+    const previous = process.env[name];
+    process.env[name] = value;
+    t.after(() => previous === undefined ? delete process.env[name] : process.env[name] = previous);
+  }
+  const time = Date.parse("2026-12-12T05:00:00Z");
+  assert.deepEqual(localDayBounds(time, "Asia/Shanghai"), {
+    date: "2026-12-12", start: Date.parse("2026-12-11T16:00:00Z") / 1000,
+    end: Date.parse("2026-12-12T16:00:00Z") / 1000,
+  });
+  const spring = localDayBounds(Date.parse("2026-03-08T17:00:00Z"), "America/New_York");
+  assert.equal(spring.end - spring.start, 23 * 3600);
+  assert.ok(isBatchTimezoneAnswer("America/New_York"));
+  const instruction = "查找今天所有品牌最新情况，并为每个品牌起草一封跟进邮件，北京时间。";
+  assert.equal(isDailyBrandFollowupRequest(instruction), true);
+  assert.equal(isDailyBrandFollowupRequest("查今天所有品牌最新情况"), false);
+  assert.equal(isDailyBrandFollowupRequest("查过去3天所有品牌合作的最新情况，并为每个品牌起草一封跟进邮件"), true);
+  assert.equal(requestedLookbackDays("最近三天"), 3);
+  assert.equal(requestedLookbackDays("in the past three days"), 3);
+  const stored = new Map();
+  t.mock.method(pool, "query", async ({ sql, values }) => {
+    if (sql.startsWith("SELECT gmail_thread_id")) return [[...stored.values()]];
+    assert.match(sql, /VALUES \(\?,\?,\?,\?,'pending'/);
+    const [owner, key, gmail_thread_id, code, recipient, subject, body, basis, parent, commandId] = values;
+    assert.equal(owner, "fixture");
+    assert.equal(key, batchThreadKey(gmail_thread_id, gmail_thread_id + "-mail", commandId));
+    assert.equal(recipient, "brand@example.com");
+    assert.equal(parent, "<" + gmail_thread_id + "-mail@example.com>");
+    assert.ok(!stored.has(gmail_thread_id));
+    stored.set(gmail_thread_id, { gmail_thread_id, subject, basis, body, code, version: 1 });
+    return [{ affectedRows: 1 }];
+  });
+  let pageTwo = 0;
+  let classified = 0;
+  let breakSecondPage = true;
+  const owner = "creator@example.com", commandId = "<command@example.com>";
+  t.mock.method(globalThis, "fetch", async (target, options) => {
+    const url = new URL(target);
+    if (url.hostname === "example.com") {
+      classified++;
+      const data = JSON.parse(JSON.parse(options.body).messages[1].content);
+      const title = data.messages.at(-1).subject;
+      const result = title === "Newsletter" ? { kind: "unrelated" } : {
+        kind: "brand", brand: "Northstar", summary: title + " 的授权待品牌确认。",
+        needsFollowup: title !== "Northstar project B", body: "Could you confirm the usage terms?\nBest,\n[Your Name]",
+      };
+      return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(result) } }] });
+    }
+    assert.equal(options.method, "GET");
+    if (url.pathname.endsWith("/messages")) {
+      const q = url.searchParams.get("q");
+      if (q.startsWith("in:sent")) return Response.json({ messages: [{ id: "signature" }] });
+      assert.match(q, /after:\d+ before:\d+/);
+      if (url.searchParams.get("pageToken") === "second") {
+        pageTwo++;
+        if (breakSecondPage) return new Response("", { status: 503 });
+        return Response.json({ messages: [{ threadId: "A" }, { threadId: "B" }, { threadId: "broken" }] });
+      }
+      return Response.json({ messages: [{ threadId: "A" }, { threadId: "newsletter" }], nextPageToken: "second" });
+    }
+    const id = url.pathname.split("/").at(-1);
+    if (id === "broken") return new Response("", { status: 503 });
+    const signature = id === "signature";
+    return Response.json(signature ? makeMail(id, owner, "brand@example.com", "Earlier", "Thanks\n\nBest,\nTerry") : {
+      id, messages: [makeMail(id + "-mail", "brand@example.com", owner, id === "newsletter" ? "Newsletter" : "Northstar project " + id, "Could we discuss the sponsorship?")],
+    });
+    function makeMail(id, from, to, subject, text) {
+      return { id, internalDate: String(time), labelIds: [from === owner ? "SENT" : "INBOX"], payload: {
+        mimeType: "text/plain", body: { data: Buffer.from(text).toString("base64url") },
+        headers: Object.entries({ From: from, To: to, Subject: subject, "Message-ID": "<" + id + "@example.com>" })
+          .map(([name, value]) => ({ name, value })),
+      } };
+    }
+  });
+  const connection = { influencer_id: "fixture", email: owner };
+  const mail = { internalDate: String(time), payload: { headers: [{ name: "Message-ID", value: commandId }] } };
+  const missingZone = await prepareDailyBrandFollowups("token", connection, mail, "查今天所有品牌并起草", []);
+  assert.equal(missingZone.needsTimezone, true);
+  const first = await prepareDailyBrandFollowups("token", connection, mail, instruction, []);
+  assert.match(first.note, /1 封跟进草稿.*\n.*Northstar project A/s);
+  assert.match(first.note, /只覆盖了部分邮件/);
+  breakSecondPage = false;
+  const second = await prepareDailyBrandFollowups("token", connection, mail, instruction, []);
+  assert.match(second.note, /2 封跟进草稿/);
+  assert.match(second.note, /Northstar project B.*可晚些发/);
+  assert.match(second.note, /未能确认或处理 1 个线程/);
+  assert.equal(pageTwo, 2);
+  assert.equal(classified, 4);
+  assert.deepEqual([...stored.keys()], ["A", "B"]);
+  assert.match(stored.get("A").body, /Best,\nTerry$/);
+  assert.doesNotMatch(stored.get("A").body, /\[Your Name\]/);
+  const a = stored.get("A"), b = stored.get("B");
+  const preview = (draft) => "<gmail-" + hash("draft:" + draft.code + ":" + draft.version).slice(0, 44) + "@binfluencer.xyz>";
+  assert.equal(selectReferencedDraft([a,b], preview(b), []), b);
+  assert.equal(selectReferencedDraft([a,b], preview({...a,version:0}), []), undefined);
+  const rolling = await prepareDailyBrandFollowups("token", connection, mail, "查过去3天所有品牌并起草", []);
+  assert.match(rolling.note, /^过去 3 天，/);
+  const rollingSearch = globalThis.fetch.mock.calls.map(call => new URL(call.arguments[0]).searchParams.get("q"))
+    .find(q => q?.startsWith("after:" + (Math.floor(time / 1000) - 3 * 86400) + " "));
+  assert.ok(rollingSearch, "the three-day interval should be exactly 72 hours");
+});
+
+test("a progress report and its draft share the selected thread and saved reply target", async (t) => {
+  const { default: pool } = await import("../lib/db/mysql-tiktok.js");
+  for (const [key, value] of Object.entries({ CLIENT_ID: "id", CLIENT_SECRET: "secret", ORIGIN: "https://example.com",
+    KEY: Buffer.alloc(32).toString("base64"), MODEL_URL: "https://example.com/model", MODEL_KEY: "test", MODEL: "test" })) {
+    const name = "INFLUENCER_GMAIL_" + key;
+    const previous = process.env[name];
+    process.env[name] = value;
+    t.after(() => previous === undefined ? delete process.env[name] : process.env[name] = previous);
+  }
+  const owner = "owner@example.com", partner = "partner@example.com", subject = "Northstar desk lamp";
+  const message = (id, from, to, text) => ({ id, threadId: "desk", labelIds: [from === owner ? "SENT" : "INBOX"],
+    payload: { mimeType: "text/plain", body: { data: Buffer.from(text).toString("base64url") },
+      headers: Object.entries({ From: from, To: to, Subject: subject, "Message-ID": "<" + id + "@example.com>" })
+        .map(([name, value]) => ({ name, value })) } });
+  const out = message("earlier", owner, partner, "Thanks for the proposal.\n\nBest,\nTerry");
+  const latest = message("latest", partner, owner, "USD 1,500 for the video. We can confirm the rate, but no payment schedule yet.");
+  let searches = 0, threadReads = 0;
+  const draftRows = [];
+  t.mock.method(pool, "query", async ({sql, values}) => {
+    assert.match(sql, /INSERT IGNORE INTO influencer_gmail_replies/);
+    draftRows.push(values);
+    return [{ affectedRows: 1 }];
+  });
+  t.mock.method(globalThis, "fetch", async (target, options) => {
+    const url = new URL(target);
+    if (url.hostname === "example.com") {
+      const input = JSON.parse(JSON.parse(options.body).messages[1].content);
+      const result = input.context ? { body: "Could you confirm the payment schedule?" } :
+        { answer: "Northstar confirmed USD 1,500. The payment schedule is still open." };
+      return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(result) } }] });
+    }
+    assert.equal(options.method, "GET");
+    if (url.pathname.endsWith("/messages")) {
+      searches++;
+      return Response.json({ messages: [{ id: "latest", threadId: "desk" }] });
+    }
+    if (url.pathname.endsWith("/threads/desk")) {
+      threadReads++;
+      return Response.json({ id: "desk", messages: [out, latest] });
+    }
+    assert.ok(url.pathname.endsWith("/messages/latest"), url.pathname);
+    return Response.json(latest);
+  });
+  const result = await handleMailTool("token", { influencer_id: "fixture", email: owner }, message("command", owner, "bin@binfluencer.xyz", "Follow up"),
+    { kind: "reply", q: "Northstar", includeProgress: true, unified: true }, "Check Northstar's progress and draft a follow-up.");
+  assert.equal(result.drafted, true);
+  assert.match(result.note, /1,500.*payment schedule is still open/);
+  assert.equal(searches, 1);
+  assert.equal(threadReads, 1);
+  assert.equal(draftRows.length, 1);
+  assert.equal(draftRows[0][2], "desk");
+  assert.equal(draftRows[0][5], "Re: Northstar desk lamp");
+  assert.match(draftRows[0][6], /Could you confirm the payment schedule\?\s*Best,\s*Terry/);
+  assert.equal(draftRows[0][8], "<latest@example.com>");
+});
+
+test("combined draft previews stay together when short and preserve global numbering when split", async () => {
+  const { draftPreviewParts, parseNumberedReview, validateDraftOperations } = await import("../lib/gmail/draft-review.js");
+  const drafts = ["Desk lamp", "Office chair", "Monitor arm"].map((subject, index) => ({
+    gmail_message_id: "draft" + (index + 1), version: 1, subject, recipient: "bin1@binfluencer.xyz", body: "Test body " + (index + 1),
+  }));
+  const together = draftPreviewParts(drafts, "共 3 封待审草稿");
+  assert.equal(together.length, 1);
+  assert.match(together[0].text, /1\. Desk lamp[\s\S]*2\. Office chair[\s\S]*3\. Monitor arm/);
+  const split = draftPreviewParts(drafts, "共 3 封待审草稿", 60);
+  assert.equal(split.length, 3);
+  assert.match(split[2].text, /3\. Monitor arm/);
+  const snapshot = drafts.map((draft, index) => ({ number: index + 1, id: draft.gmail_message_id, version: 1, subject: draft.subject }));
+  const evidence = ["品牌1的草稿可以直接发送", "品牌2的草稿改问2月档期，再给我审核没问题再发送", "品牌方3的草稿增加对付款日期的提问，改完直接发"];
+  const instruction = evidence.join("；");
+  const result = validateDraftOperations({ operations: [
+    {number: 1, action: "send", evidence: evidence[0]},
+    {number: 2, action: "editSend", change: "改问2月档期", evidence: evidence[1]},
+    {number: 3, action: "editSend", change: "增加对付款日期的提问", evidence: evidence[2]},
+  ]}, instruction, snapshot, [1, 2, 3]);
+  assert.deepEqual(result.operations.map(item => item.action), ["send", "editReview", "editSend"]);
+  const actual = "1 发吧；2 把时间问题改成询问能否在 2 月 7 日交付，先给我审核；3 增加一句询问付款方式，改完直接发。";
+  const mixed = validateDraftOperations(parseNumberedReview(actual), actual, snapshot, [1, 2, 3]);
+  assert.deepEqual(mixed.operations.map(item => item.action), ["send", "editReview", "editSend"]);
+  assert.equal(mixed.operations[1].change, "把时间问题改成询问能否在 2 月 7 日交付");
+  assert.equal(mixed.operations[2].change, "增加一句询问付款方式");
+  const request = "3 改成请对方发送付款信息";
+  assert.equal(validateDraftOperations(parseNumberedReview(request), request, snapshot, [1, 2, 3]).operations[0].action, "editReview");
+  assert.equal(validateDraftOperations({ operations: [
+    {number: 2, action: "send", evidence: evidence[0]},
+  ]}, instruction, snapshot, [1, 2, 3]).operations[0].action, null);
+  assert.deepEqual(validateDraftOperations({ operations: [
+    {action: "send", evidence: "发吧"},
+  ]}, "发吧", snapshot, [3]).operations.map(item=>item.draft.number), [3]);
+  assert.equal(validateDraftOperations({operations:[{number:1,action:"send",evidence:"1先别发送"}]},
+    "1先别发送", snapshot, [1,2]).operations[0]?.action, null);
+});

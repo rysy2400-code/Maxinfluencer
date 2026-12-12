@@ -1,3 +1,4 @@
+import { looksLikeReviewReply } from "../lib/gmail/draft-review.js";
 import { setTimeout as delay } from "node:timers/promises";
 /**
  * Worker：消费 tiktok_influencer_email_events 事件表，调用 LLM 做决策。
@@ -9,7 +10,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import dotenv from "dotenv";
 import { gmailTrialOfferAllowed, handleGmailTrialResponse, saveGmailTrialInterest } from "../lib/gmail/trial-interest.js";
 import { handleProductFeedback } from "../lib/email/product-feedback.js";
-import { actionableGmailIntent, campaignGmailNote, unifiedGmailGuidance } from "../lib/gmail/intents.js";
+import { actionableGmailIntent, campaignGmailNote, isDailyBrandFollowupRequest, unifiedGmailGuidance } from "../lib/gmail/intents.js";
+import { isBatchTimezoneAnswer } from "../lib/gmail/batch-followups.js";
 import { command, executeBinGmailEvent, handleBinGmailEvent, replyText } from "../lib/gmail/mailbox.js";
 import path from "path";
 import { fileURLToPath, pathToFileURL } from "url";
@@ -1607,6 +1609,22 @@ export async function processInfluencerEmailEvent(event, { alreadyClaimed = fals
     return;
   }
 
+  if (gmailRoute?.mailboxCommand && isBatchTimezoneAnswer(instruction)) {
+    const result = await executeBinGmailEvent(event, { ...gmailRoute, unified: true, timezoneOnly: true });
+    if (result?.verified) {
+      await markEventStatus(event.id, "succeeded", null);
+      return;
+    }
+  }
+
+  if (gmailRoute?.mailboxCommand && !direct && looksLikeReviewReply(instruction)) {
+    const result = await executeBinGmailEvent(event, { ...gmailRoute, unified: true, reviewOnly: true });
+    if (result?.verified) {
+      await markEventStatus(event.id, "succeeded", null);
+      return;
+    }
+  }
+
   if (!event.influencer_id) {
     await processBrandInquiry(event);
     return;
@@ -1808,7 +1826,8 @@ export async function processInfluencerEmailEvent(event, { alreadyClaimed = fals
     return;
   }
 
-  const gmailIntent = actionableGmailIntent(decision.gmailIntent);
+  const gmailIntent = isDailyBrandFollowupRequest(instruction)
+    ? { kind: "dailyBrandFollowups" } : actionableGmailIntent(decision.gmailIntent);
   const maintain = (sourceEvent) => applyMaintenanceFromDecision({
     decision, event: sourceEvent, executions, influencerRow,
     influencerId: canonicalEventInfluencerId, conversationHistory,
@@ -2209,6 +2228,8 @@ ${CONTENT_BRIEF_PRE_APPROVAL_PROMPT_RULES}
 ${unifiedGmailGuidance}
 Gmail 工具只由结构化字段触发。用户要求查个人邮箱时 gmailIntent 必须填写 search；用户要求改 Gmail 草稿时必须填写 edit。即使工具尚未调用也必须填写。普通回信、备注、updates 均不能代替该字段。
 例：查 Orbit 付款并问 Halo 审核 → gmailIntent={"kind":"search","q":"Orbit","dealProgress":true}，gmailLookup=null，gmailCampaignId=activeExecutions 中 Halo 的 ID，gmailReplyNote="Halo 的视频正在审核。"
+例：查 Orbit 最新进展并起草跟进 → gmailIntent={"kind":"reply","q":"Orbit","includeProgress":true}，gmailLookup=null。
+例：查过去 3 天所有品牌合作最新情况并逐笔起草跟进 → gmailIntent={"kind":"dailyBrandFollowups"}，gmailLookup=null。
 例：改草稿价到 800、以后沿用、顺便查 Beacon → gmailIntent={"kind":"edit","edit":"改草稿价到 800"}，gmailLookup={"kind":"search","q":"Beacon"}，gmailReplyNote=null，同时返回 profileDelta。
 每次返回顶层 gmailIntent、gmailLookup、gmailReplyNote；每个字段没有对应请求则填 null。只有同一封邮件同时要求使用 Gmail 和查询 Bin 管理的 Campaign 时，才填写 gmailReplyNote；只问 Campaign 时用 outboundEmails 回复。只写用户所问 Campaign 的结论，不写工具调用计划。
 `;
