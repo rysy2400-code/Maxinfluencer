@@ -1,3 +1,4 @@
+import { ensureGmailTrialOffer } from "../lib/gmail/trial-offer.js";
 import { looksLikeReviewReply } from "../lib/gmail/draft-review.js";
 import { setTimeout as delay } from "node:timers/promises";
 /**
@@ -778,6 +779,7 @@ async function handleOutboundEmails(decision, event, executions) {
         payload: {
           kind: "email_outbound",
           businessProfileMailStep: email.businessProfileMailStep || null,
+          gmailTrialOnly: email.gmailTrialOnly === true,
           status: sendErr ? "failed" : "succeeded",
           error: sendErr ? { message: sendErr?.message || String(sendErr) } : null,
           email: {
@@ -1475,20 +1477,23 @@ async function applyBusinessProfileMailStep({ decision, event, influencerId, ste
 
   const allowed = {
     profile_questions: !hasStep("profile_questions"),
-    gmail_trial_offer: gmailTrialEligible && !decision.profileDelta?.questions?.length && isBusinessMailboxProfileReady(profile?.saved ? profile.profileMarkdown : markdown),
+    gmail_trial_offer: gmailTrialEligible && /@gmail\.com$/i.test(event.from_email || "") &&
+      !followup.explicitDecline && !decision.profileDelta?.doNotContact &&
+      isBusinessMailboxProfileReady(profile?.saved ? profile.profileMarkdown : markdown),
     decline_feedback: inviteSent && followup.explicitDecline === true &&
       !candidateReason && !hasStep("decline_feedback") && !steps.some((entry) => entry.declineReason),
   };
-  if (!Array.isArray(decision.outboundEmails)) return;
+  if (!Array.isArray(decision.outboundEmails)) decision.outboundEmails = [];
   const eligibleReply = influencerId && !isLikelyAutoReply(event.subject, event.body_text) &&
     !isBodyEffectivelyEmpty(event.body_text) && !decision.systemQuoteResponses?.length;
+  const isMailboxDiscussion = Boolean(actionableGmailIntent(decision.gmailIntent));
+  const from = String(event.from_email || "").trim().toLowerCase();
   const used = new Set();
   decision.outboundEmails = decision.outboundEmails.flatMap((email) => {
     if (!email) return [];
     const step = email.businessProfileMailStep;
     if (!step) return [email];
     const to = String(email.to || event.from_email || "").trim().toLowerCase();
-    const from = String(event.from_email || "").trim().toLowerCase();
     if (!eligibleReply || !from || to !== from || used.has(step)) return [];
     used.add(step);
     const body = String(email.body || email.bodyText || "");
@@ -1499,6 +1504,11 @@ async function applyBusinessProfileMailStep({ decision, event, influencerId, ste
     const fallback = typeof email.fallbackBody === "string" ? email.fallbackBody.trim() : "";
     return fallback ? [{ ...email, body: fallback, businessProfileMailStep: null }] : [];
   });
+  const acknowledgmentOnly = /^(?:thank you(?: for the update| for your response)?|thanks(?: for the update)?|ok(?:ay)?|收到|好的|谢谢)[。.!！]?$/i.test(replyText(event.body_text || ""));
+  if (eligibleReply && !isMailboxDiscussion && !acknowledgmentOnly) {
+    ensureGmailTrialOffer(decision, { eligible: allowed.gmail_trial_offer,
+      markdown: profile?.saved ? profile.profileMarkdown : markdown, email: from });
+  }
 }
 
 async function processBrandInquiry(event) {
@@ -2094,7 +2104,7 @@ ${hasManagedCampaigns ? binManagedCampaignPrompt : ""}
 - 结合本封来信、历史、已有档案和收发记录，预判本封更新后哪些资料会齐全。集中补问、邀请、问拒绝原因写在完整正文落款之前，各只出现一次。
 - profile_questions：首次实质回复后，一次补问未回答的核心资料：合作账号、至少一种内容形式及起步价、偏好品类、长期排除（可明确无/按项目判断）、通常交付周期、近期可接单窗口、常住国家。已有账号直接使用。YouTube 红人已知频道、账号或可确认频道归属的公开视频时，绝不重复问 YouTube 主页；可选问还有哪些平台接受合作。只问未知项，允许跳过。首次补问绝不索取收件人姓名、地址、电话或其他寄样信息。
 - 寄样信息属于商务资料，使用单独的主档 shippingInfo 字段。仅明确确认合作、进入实体商品寄样阶段后才询问。常住地使用 confirmedResidenceCountry，已有则不问。常住地、近期窗口都属于核心商务资料。
-- gmail_trial_offer：gmailTrialEligible=true 且档案已有平台账号和至少一种明确报价时，只要本轮是实质性商务沟通（例如红人确认偏好、报价或接单窗口）且回复已处理当前事项，就应自然询问是否想让 Bin 帮忙处理品牌合作邮件，并将该回信的 businessProfileMailStep 设为 gmail_trial_offer。这个邀请不依赖当前存在可匹配的 Campaign；本轮没有活跃 Campaign 也可以询问。结合对方刚提到的价格、偏好或档期，说明识别到新的品牌邀约时可在此线程提醒、拟草稿，默认等本人确认才发。只问试用意愿，不要求改主页邮箱，不附授权链接，也不预告发送链接。红人有更紧急的问题或明确拒绝就省略。
+- gmail_trial_offer：gmailTrialEligible=true 且档案已有平台账号和至少一种明确报价时，只要本轮是实质性商务沟通（例如红人确认偏好、报价或接单窗口）且回复已处理当前事项，就应自然询问是否想让 Bin 帮忙处理 Gmail 里的品牌合作邮件（正文明确写 Gmail），并将该回信的 businessProfileMailStep 设为 gmail_trial_offer。这个邀请不依赖当前存在可匹配的 Campaign；本轮没有活跃 Campaign 也可以询问。优先完成当前业务事项，若当前仍需向红人补齐核心资料，先补问。本轮只有可选资料缺项时，不能因此漏问邮件管理意愿。结合对方刚提到的价格、偏好或档期，说明识别到新的品牌邀约时可在此线程提醒、拟草稿，默认等本人确认才发。只问试用意愿，不要求改主页邮箱，不附授权链接，也不预告发送链接。红人有更紧急的问题或明确拒绝就省略。
 - 一封有邀请也需要补问时，标为 gmail_trial_offer，正文只问一次，fallbackBody 为省去邀请的普通业务回复。首次集中补问可标 profile_questions。
 - 明确拒绝后尊重对方，不再次询问。Gmail 试用意愿和授权链接由后端按实际线程处理，不自行宣称链接已发送。
 - 自动回复、仅确认收到、已要求停止联系、商单状态要求静默时，不生成这些步骤。若本轮只回复没有合适机会，也不附带资料问题或邀请。邮件语言跟随红人。

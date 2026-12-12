@@ -60,3 +60,43 @@ const externalOnlyPrompt = buildInfluencerEmailSystemPrompt(false);
 assert.doesNotMatch(externalOnlyPrompt, /视频上线后 2 周内付款/);
 assert.match(buildInfluencerEmailSystemPrompt(true), /视频上线后 2 周内付款/);
 assert.equal(externalOnlyPrompt.match(/【本轮能力选择】/g)?.length, 1);
+
+const { ensureGmailTrialOffer } = await import("../lib/gmail/trial-offer.js");
+const { guardTrialConsent, trialDeclineReply } = await import("../lib/gmail/trial-interest.js");
+const offerContext = { eligible: true, markdown: ready, email: "creator@gmail.com" };
+const decision = { outboundLanguage: "en", profileDelta: { questions: ["optional extras"] },
+  outboundEmails: [{ body: "Your quote is with the brand.\n\nBest,\nBin" }] };
+ensureGmailTrialOffer(decision, offerContext);
+assert.equal(decision.outboundEmails.length, 1);
+assert.equal(decision.outboundEmails[0].businessProfileMailStep, "gmail_trial_offer");
+assert.match(decision.outboundEmails[0].body, /Would you like.*Gmail/);
+assert.doesNotMatch(decision.outboundEmails[0].body, /https?:|authorization link/);
+const combined = decision.outboundEmails[0].body;
+ensureGmailTrialOffer(decision, offerContext);
+assert.equal(decision.outboundEmails[0].body, combined);
+for (const context of [
+  {...offerContext, eligible: false}, {...offerContext, email: "creator@freenet.de"},
+  {...offerContext, markdown: BUSINESS_PROFILE_TEMPLATE},
+]) {
+  const pending = { outboundEmails: [{ body: "Thanks for the quote." }] };
+  ensureGmailTrialOffer(pending, context);
+  assert.equal(pending.outboundEmails[0].businessProfileMailStep, undefined);
+}
+const stillAsking = { outboundEmails: [{ body: "Could you share your starting rates?", businessProfileMailStep: "profile_questions" }] };
+ensureGmailTrialOffer(stillAsking, offerContext);
+assert.equal(stillAsking.outboundEmails[0].businessProfileMailStep, "profile_questions");
+const mislabeled = { outboundEmails: [{ body: "Your quote is with the brand. I will keep you posted.", businessProfileMailStep: "profile_questions" }] };
+ensureGmailTrialOffer(mislabeled, offerContext);
+assert.equal(mislabeled.outboundEmails[0].businessProfileMailStep, "gmail_trial_offer");
+const onlyTrial = { outboundEmails: [], outboundLanguage: "de" };
+ensureGmailTrialOffer(onlyTrial, offerContext);
+assert.equal(onlyTrial.outboundEmails[0].gmailTrialOnly, true);
+assert.match(onlyTrial.outboundEmails[0].body, /Möchtest du/);
+assert.equal(guardTrialConsent({state:"accepted"},"Sounds great, thank you!",false).state,"clarify");
+assert.equal(guardTrialConsent({state:"other"},"Sounds great, thank you!",true).state,"accepted");
+assert.equal(guardTrialConsent({state:"accepted"},"I'd like to try the Gmail pilot.",false).state,"accepted");
+assert.equal(guardTrialConsent({state:"accepted"},"I accept the brand’s offer.",false),null);
+assert.equal(guardTrialConsent({state:"question"},"Can access be limited to sponsorship emails?",false).state,"question");
+assert.match(trialDeclineReply("I don't need inbox management.",false),/If you’d like/);
+assert.equal(trialDeclineReply("I don't need inbox management; I have a team.",false,"I have a team"),"Understood.");
+assert.equal(trialDeclineReply("No thanks",true),"Understood.");
