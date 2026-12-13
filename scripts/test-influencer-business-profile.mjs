@@ -1,3 +1,4 @@
+import test from "node:test";
 import assert from "node:assert/strict";
 import { seedKnownPlatformProfiles } from "../lib/influencer/business-profile-platform-identity.js";
 import {
@@ -62,7 +63,7 @@ assert.match(buildInfluencerEmailSystemPrompt(true), /视频上线后 2 周内�
 assert.equal(externalOnlyPrompt.match(/【本轮能力选择】/g)?.length, 1);
 
 const { ensureGmailTrialOffer } = await import("../lib/gmail/trial-offer.js");
-const { guardTrialConsent, trialDeclineReply } = await import("../lib/gmail/trial-interest.js");
+const { gmailTrialQuestionsReply, guardTrialConsent, trialDeclineReply } = await import("../lib/gmail/trial-interest.js");
 const offerContext = { eligible: true, markdown: ready, email: "creator@gmail.com" };
 const decision = { outboundLanguage: "en", profileDelta: { questions: ["optional extras"] },
   outboundEmails: [{ body: "Your quote is with the brand.\n\nBest,\nBin" }] };
@@ -100,3 +101,20 @@ assert.equal(guardTrialConsent({state:"question"},"Can access be limited to spon
 assert.match(trialDeclineReply("I don't need inbox management.",false),/If you’d like/);
 assert.equal(trialDeclineReply("I don't need inbox management; I have a team.",false,"I have a team"),"Understood.");
 assert.equal(trialDeclineReply("No thanks",true),"Understood.");
+
+
+test("Gmail trial questions describe terms, access and approval without starting OAuth", () => {
+  const answer = gmailTrialQuestionsReply(false);
+  assert.match(answer, /free to use/);
+  assert.match(answer, /expect to keep it free long term/);
+  assert.match(answer, /does not involve commissions or exclusivity/);
+  assert.match(answer, /read and send Gmail messages/);
+  assert.match(answer, /cannot limit read access/);
+  assert.match(answer, /approve before sending/);
+  assert.match(answer, /product team/);
+  assert.doesNotMatch(answer, /https?:/);
+  assert.match(gmailTrialQuestionsReply(true), /免费使用.*等你确认后再发/);
+  for (const question of ["Is this free?", "What Gmail access is required?", "Can I approve every reply?"]) {
+    assert.equal(guardTrialConsent({ state: "question", evidence: question }, question, true).state, "question");
+  }
+});
