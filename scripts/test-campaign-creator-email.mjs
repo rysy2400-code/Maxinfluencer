@@ -153,7 +153,7 @@ test("binds the authenticated campaign and resolved creator, ignores tool-suppli
   });
   assert.deepEqual(bindings, [
     [campaignId, "creator", campaignId, "creator"],
-    [campaignId, "creator-123", campaignId, "creator-123"],
+    [campaignId, "creator-123", campaignId, "creator-123", 0],
   ]);
   assert.equal(result.success, true);
   assert.match(result.message, /原文节选.*北京时间/);
@@ -197,4 +197,117 @@ test("does not treat email addresses, sends or edits as historical lookups", () 
   assert.equal(isCampaignEmailHistoryQuestion("@alice 帮我回复说报价接受了"), false);
   assert.equal(isCampaignEmailHistoryQuestion("@alice 有改过报价吗？"), true);
   assert.equal(isCampaignEmailHistoryQuestion("@alice What did she quote originally?"), true);
+});
+
+test("routes the reported ad-code question to the read-only tool", async () => {
+  const agent = new CampaignExecutionAgent();
+  const result = await agent.processWithTools(
+    [{ role: "user", content: "@lapizcreativo3d 这位红人辛苦看看邮件中有无ad code 我验收需要ad code" }],
+    { campaignId, published: true }
+  );
+  assert.equal(result.toolCall?.toolName, "query_campaign_creator_email");
+});
+
+test("pages past recent mail and returns only the corroborated ad code", async () => {
+  const token = "adcode-Abcdef1234567890_Abcdef1234567890";
+  const row = reply(`Hi Team,\nAd Code:\n${token}\nPrivate email: private@example.invalid`, null, { email_event_id: 42 });
+  const offsets = [];
+  const result = await queryCampaignCreatorEmail({ influencerId: "creator" }, {
+    ...context, lastUserMessage: "@creator 邮件中有无 ad code",
+  }, {
+    authorize: allowed,
+    query: async (sql, args) => {
+      if (sql.includes("FROM tiktok_advertiser_agent_event")) {
+        assert.deepEqual(args, [campaignId, "creator-id", [42]]);
+        return [{ email_event_id: "42", platform: "instagram", ad_code: token }];
+      }
+      if (sql.includes("FROM tiktok_campaign_execution")) return [{ influencer_id: "creator-id" }];
+      offsets.push(args.at(-1));
+      return args.at(-1) === 0 ? Array.from({ length: 75 }, () => sent("Hi")) : [row];
+    },
+  });
+  assert.deepEqual(offsets, [0, 75]);
+  assert.ok(result.message.includes(token));
+  assert.doesNotMatch(result.message, /private|example|Hi Team/);
+});
+
+test("blocks uncorroborated codes, codes in other sections and injected artifact values", async () => {
+  const token = "adcode-Abcdef1234567890_Abcdef1234567890";
+  for (const [body, attested] of [
+    [`Ad Code:\n${token}`, `${token} private@example.invalid`],
+    [`Campaign: CAMP-OTHER\nAd Code:\n${token}`, token],
+    [`Hi\n> Ad Code: ${token}`, token],
+    [`My personal token: ${token}`, token],
+    [`Ad Code: ${token}\nThis is for another campaign.`, token],
+  ]) {
+    const result = await queryCampaignCreatorEmail({ influencerId: "creator" }, {
+      ...context, lastUserMessage: "@creator 邮件中有无 ad code",
+    }, {
+      authorize: allowed,
+      query: async (sql) => sql.includes("FROM tiktok_advertiser_agent_event")
+        ? [{ email_event_id: "42", platform: "instagram", ad_code: attested }]
+        : sql.includes("FROM tiktok_campaign_execution")
+          ? [{ influencer_id: "creator-id" }]
+          : [reply(body, null, { email_event_id: 42 })],
+    });
+    assert.match(result.message, /暂未找到/);
+    assert.ok(!result.message.includes(token));
+  }
+});
+
+test("returns only recognized publication links without query tracking or private data", async () => {
+  const clean = "https://www.instagram.com/reel/ABCdef123/";
+  const raw = `${clean}?igsh=private-data`;
+  const result = await queryCampaignCreatorEmail({ influencerId: "creator" }, {
+    ...context, lastUserMessage: "@creator 查发布链接",
+  }, {
+    authorize: allowed,
+    query: async (sql) => sql.includes("FROM tiktok_advertiser_agent_event")
+      ? [{ email_event_id: "42", platform: "instagram", video_link: raw }]
+      : sql.includes("FROM tiktok_campaign_execution")
+        ? [{ influencer_id: "creator-id" }]
+        : [reply(`Instagram Reel: ${raw}`, null, { email_event_id: 42 })],
+  });
+  assert.ok(result.message.includes(clean));
+  assert.doesNotMatch(result.message, /igsh|private-data/);
+});
+
+test("displays payment terms and registration or shipping status without collecting private fields", () => {
+  const rows = [
+    sent("Payment will be made via PayPal within 14 days after acceptance."),
+    sent("Registration is complete."),
+    sent("The sample was delivered."),
+    sent("Registration is complete.\nPrivate email: personal@example.invalid"),
+    sent("The sample was delivered.\nShipping address: 10 Test Road"),
+  ];
+  assert.deepEqual(quotes(rows, "查付款、注册状态和寄样"), [
+    "Payment will be made via PayPal within 14 days after acceptance.",
+    "Registration is complete.",
+    "The sample was delivered.",
+  ]);
+  assert.deepEqual(requestedEmailTopics("付款银行账号是什么"), []);
+});
+
+test("returns the exact current product registration email for recharge", async () => {
+  const question = "@creator 查一下本产品的注册邮箱，我要给她充值";
+  assert.deepEqual(requestedEmailTopics(question), ["registrationEmail"]);
+  assert.equal(isCampaignEmailHistoryQuestion(question), true);
+  const result = await queryCampaignCreatorEmail({ influencerId: "creator" }, {
+    ...context, lastUserMessage: question,
+  }, {
+    authorize: allowed,
+    query: async (sql) => sql.includes("FROM tiktok_campaign_execution")
+      ? [{ influencer_id: "creator-id" }]
+      : [
+          reply("产品注册邮箱：Product.User+credit@example.invalid", "请提供产品注册邮箱。", { email_event_id: 42 }),
+          reply("产品注册邮箱：other@example.invalid", "Please send me your contact details.", { email_event_id: 43 }),
+          reply("My personal email is personal@example.invalid", "请提供产品注册邮箱。", { email_event_id: 44 }),
+          reply("Campaign: CAMP-OTHER\n产品注册邮箱：other@example.invalid", "请提供产品注册邮箱。", { email_event_id: 45 }),
+          reply("产品注册邮箱：one@example.invalid\n个人邮箱：personal@example.invalid", "请提供产品注册邮箱。", { email_event_id: 46 }),
+        ],
+  });
+  assert.match(result.message, /产品注册邮箱 `Product\.User\+credit@example\.invalid`/);
+  assert.doesNotMatch(result.message, /other@|personal@|one@/);
+  assert.deepEqual(requestedEmailTopics("@creator 查个人邮箱"), []);
+  assert.deepEqual(requestedEmailTopics("@creator 查其他 Campaign 的产品注册邮箱"), []);
 });
