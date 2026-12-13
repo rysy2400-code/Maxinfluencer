@@ -270,3 +270,13 @@ test("sort: all-timestamp session stays chronological", () => {
     ["a", "b"]
   );
 });
+
+test("preserves server-saved email rounds beyond historical foreign-link cleanup", () => {
+  const turnId = "f8940542-9860-468e-8116-6f62013dd6b7";
+  const createdAt = "2026-12-14T06:00:00.000Z";
+  const old = { role: "user", content: "误入的历史，https://nexbie.com", createdAt: "2026-12-13T04:00:00.000Z" };
+  const question = { role: "user", content: "@alice 发过投流码吗？", createdAt, campaignEmailTurnId: turnId };
+  const answer = { role: "assistant", content: "发过。", createdAt, campaignEmailTurnId: turnId };
+  assert.deepEqual(stripForeignCampaignBlocks([old, question, answer], "VAST AI 3D 模型生成器"), [question, answer]);
+  assert.deepEqual(mergeSessionMessages([question, answer], [question, answer]), [question, answer]);
+});

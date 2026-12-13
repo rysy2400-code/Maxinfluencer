@@ -6878,6 +6878,7 @@ export default function HomePage() {
       sessionIdForChat &&
       executionCampaignSessionRef.current === sessionIdForChat &&
       resolvedCampaignIdRef.current &&
+      !attachmentList?.length &&
       isCampaignEmailHistoryQuestion(displayContent)
     );
     const useBoundMessages = readOnlyEmail && messagesBoundSessionIdRef.current === sessionIdForChat;
@@ -7046,7 +7047,10 @@ export default function HomePage() {
             reloadSessions: false,
             force: true,
           });
-          if (!activeChatSessionIdsRef.current.has(sessionIdForChat)) {
+          if (
+            !activeChatSessionIdsRef.current.has(sessionIdForChat) &&
+            chatDraftsBySessionRef.current.get(sessionIdForChat) === messagesSnapshot
+          ) {
             chatDraftsBySessionRef.current.delete(sessionIdForChat);
           }
         }, 1000);
@@ -7267,12 +7271,15 @@ export default function HomePage() {
         if (data && data.reply) {
           const finalMessages = applyChatDraft((prev) => {
             const updated = [...prev];
-            if (updated[assistantMessageIndex]) {
+            if (emailResult?.userMessage && emailResult?.assistantMessage) {
+              updated[assistantMessageIndex - 1] = emailResult.userMessage;
+              updated[assistantMessageIndex] = emailResult.assistantMessage;
+            } else if (updated[assistantMessageIndex]) {
               updated[assistantMessageIndex] = {
                 ...updated[assistantMessageIndex],
                 content: data.reply,
                 createdAt: chatMessageCompletedAt(),
-                thinking: data.thinking
+                thinking: data.thinking,
               };
             }
             return updated;
@@ -7312,7 +7319,13 @@ export default function HomePage() {
             loadCampaignSessions({ silent: true }).catch(() => {});
           }
 
-          if (finalMessages) {
+          if (finalMessages && emailResult?.userMessage && emailResult?.assistantMessage) {
+            // This pair is already in the authenticated session. Do not replace
+            // the server history with a delayed browser snapshot.
+            if (chatDraftsBySessionRef.current.get(sessionIdForChat) === finalMessages) {
+              chatDraftsBySessionRef.current.delete(sessionIdForChat);
+            }
+          } else if (finalMessages) {
             scheduleChatRoundPersist(finalMessages, nextCtx || chatContext);
           }
         }

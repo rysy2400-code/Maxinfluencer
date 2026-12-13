@@ -19,8 +19,9 @@ test("recovers from a browser Load failed error and an upstream restart", async 
   });
   assert.equal(result.reply, "红人发过投流码。");
   assert.deepEqual(waits, [600, 1400]);
+  assert.match(payloads[0].turnId, /^[a-f0-9-]{36}$/i);
   assert.deepEqual(payloads, Array.from({ length: 3 }, () => ({
-    sessionId: "fixture-session", messages: [message], readOnlyCampaignEmail: true,
+    sessionId: "fixture-session", messages: [message], readOnlyCampaignEmail: true, turnId: payloads[0].turnId,
   })));
 });
 
