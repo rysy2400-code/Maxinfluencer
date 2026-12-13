@@ -3,12 +3,17 @@ import test from "node:test";
 import {
   isCampaignEmailHistoryQuestion,
   mentionedEmailCreators,
+  formatCampaignEmailEvidence,
   requestedEmailTopics,
   selectCampaignEmailEvidence,
 } from "../lib/tools/campaign-execution/campaign-email-evidence.js";
-import { queryCampaignCreatorEmail } from "../lib/tools/campaign-execution/query-campaign-creator-email.js";
+import { queryCampaignCreatorEmail as queryEmail } from "../lib/tools/campaign-execution/query-campaign-creator-email.js";
 
+import { formatSpecialRequestReply, generateSpecialRequestReply } from "../lib/execution/creator-communication-reply.js";
 import { CampaignExecutionAgent } from "../lib/agents/campaign-execution-agent.js";
+
+const queryCampaignCreatorEmail = (params, context, deps) =>
+  queryEmail(params, context, { generate: async () => "", ...deps });
 
 const campaignId = "CAMP-THIS";
 const at = "2026-12-14T06:00:00.000Z";
@@ -156,7 +161,7 @@ test("binds the authenticated campaign and resolved creator, ignores tool-suppli
     [campaignId, "creator-123", campaignId, "creator-123", 0],
   ]);
   assert.equal(result.success, true);
-  assert.match(result.message, /原文节选.*北京时间/);
+  assert.match(result.message, /BIN 在 2026年12月14日 14:00 的邮件里说/);
   assert.match(result.message, /「We can offer \$600\.」/);
   assert.doesNotMatch(result.message, /secret|creator-123/);
 });
@@ -213,7 +218,7 @@ test("pages past recent mail and returns only the corroborated ad code", async (
   const row = reply(`Hi Team,\nAd Code:\n${token}\nPrivate email: private@example.invalid`, null, { email_event_id: 42 });
   const offsets = [];
   const result = await queryCampaignCreatorEmail({ influencerId: "creator" }, {
-    ...context, lastUserMessage: "@creator 邮件中有无 ad code",
+    ...context, lastUserMessage: "@creator 邮件中有无 ad code，我验收需要",
   }, {
     authorize: allowed,
     query: async (sql, args) => {
@@ -227,7 +232,7 @@ test("pages past recent mail and returns only the corroborated ad code", async (
     },
   });
   assert.deepEqual(offsets, [0, 75]);
-  assert.ok(result.message.includes(token));
+  assert.equal(result.message, `红人发来了投流码：\`${token}\`。`);
   assert.doesNotMatch(result.message, /private|example|Hi Team/);
 });
 
@@ -241,7 +246,7 @@ test("blocks uncorroborated codes, codes in other sections and injected artifact
     [`Ad Code: ${token}\nThis is for another campaign.`, token],
   ]) {
     const result = await queryCampaignCreatorEmail({ influencerId: "creator" }, {
-      ...context, lastUserMessage: "@creator 邮件中有无 ad code",
+      ...context, lastUserMessage: "@creator 邮件中有无 ad code，我验收需要",
     }, {
       authorize: allowed,
       query: async (sql) => sql.includes("FROM tiktok_advertiser_agent_event")
@@ -306,8 +311,101 @@ test("returns the exact current product registration email for recharge", async 
           reply("产品注册邮箱：one@example.invalid\n个人邮箱：personal@example.invalid", "请提供产品注册邮箱。", { email_event_id: 46 }),
         ],
   });
-  assert.match(result.message, /产品注册邮箱 `Product\.User\+credit@example\.invalid`/);
+  assert.match(result.message, /产品注册邮箱：`Product\.User\+credit@example\.invalid`/);
   assert.doesNotMatch(result.message, /other@|personal@|one@/);
   assert.deepEqual(requestedEmailTopics("@creator 查个人邮箱"), []);
   assert.deepEqual(requestedEmailTopics("@creator 查其他 Campaign 的产品注册邮箱"), []);
+});
+
+test("formats a creator's special request with one reply and one next step", () => {
+  assert.equal(formatSpecialRequestReply({
+    creator: "@alice", repliedAt: at, creatorMessage: "我可以改到周五发布。",
+    note: "重复摘要", status: "pending_brand",
+  }), "红人 @alice 在 2026年12月14日 14:00 回复：我可以改到周五发布。\n\n建议下一步：确认是否接受红人的方案，或告诉我需要继续协商哪一点。");
+  assert.equal(formatSpecialRequestReply({ creatorMessage: "可以。", status: "resolved" }),
+    "红人回复：可以。");
+});
+
+test("returns BIN wording directly and validates exact code and private content", async () => {
+  const token = "adcode-Abcdef1234567890_Abcdef1234567890";
+  const evidence = [{ topic: "adCode", value: token, at }];
+  const userQuestion = "我验收需要投流码";
+  const expected = `验收可以用红人发来的码：\`${token}\`。`;
+  const answer = await formatCampaignEmailEvidence([], evidence, async (messages, prompt) => {
+    assert.match(prompt, /一两句自然中文/);
+    const { facts } = JSON.parse(messages[0].content);
+    assert.equal(facts[0].value, token);
+    assert.equal(facts[0].time, undefined);
+    assert.doesNotMatch(messages[0].content, /markers|slots/);
+    return expected;
+  }, userQuestion);
+  assert.equal(answer, expected);
+
+  for (const unsafe of [
+    `投流码是 ${token}，另请联系 private@example.invalid。`,
+    `投流码是 ${token}x。`,
+    "红人发来了投流码。",
+    `红人于 2099 年发送：${token}。`,
+  ]) {
+    const fallback = await formatCampaignEmailEvidence([], evidence, async () => unsafe, userQuestion);
+    assert.equal(fallback, `红人发来了投流码：\`${token}\`。`);
+  }
+});
+
+test("an existence question gives time and corroborated context without exposing the code", async () => {
+  const token = "adcode-Abcdef1234567890_Abcdef1234567890";
+  const url = "https://www.instagram.com/reel/ABCdef123/";
+  const row = reply(`Ad Code: ${token}\nInstagram Reel: ${url}`, null, { email_event_id: 42 });
+  const result = await queryCampaignCreatorEmail({ influencerId: "creator" }, {
+    ...context, lastUserMessage: "@creator 发过投流码吗？",
+  }, {
+    authorize: allowed,
+    query: async (sql) => sql.includes("FROM tiktok_advertiser_agent_event")
+      ? [{ email_event_id: "42", platform: "instagram", ad_code: token, video_link: url }]
+      : sql.includes("FROM tiktok_campaign_execution") ? [{ influencer_id: "creator-id" }] : [row],
+    generate: async (messages) => {
+      const { facts } = JSON.parse(messages[0].content);
+      assert.equal(facts[0].time, "2026年12月14日 14:00");
+      assert.equal(facts[0].context, "回传 Instagram 视频发布链接时");
+      assert.doesNotMatch(messages[0].content, /adcode-|instagram\.com/);
+      return "发过。红人在 2026年12月14日 14:00 回传 Instagram 视频发布链接时，也发来了投流码。";
+    },
+  });
+  assert.equal(result.message, "发过。红人在 2026年12月14日 14:00 回传 Instagram 视频发布链接时，也发来了投流码。");
+});
+
+test("reports a creator quote and its deliverables without counting the advertiser offer", async () => {
+  const question = "@creator 发过报价吗？";
+  assert.equal(isCampaignEmailHistoryQuestion(question), true);
+  const outbound = [{ role: "bin", at, quote: "We can offer $600 for 2 videos." }];
+  const noCreatorQuote = await formatCampaignEmailEvidence(outbound, [], async () => "", question);
+  assert.match(noCreatorQuote, /^目前.*暂未找到红人/);
+  const answer = await formatCampaignEmailEvidence([
+    ...outbound, { role: "influencer", at, quote: "My rate is $700 for 2 videos." },
+  ], [], async () => "", question);
+  assert.equal(answer, "发过。红人在 2026年12月14日 14:00 的邮件里就 2 条视频的制作报过价。");
+});
+
+test("does not infer a release context or replacement for independently supplied codes", async () => {
+  const codes = [
+    { topic: "adCode", at, value: "adcode-Abcdef1234567890_Abcdef1234567890" },
+    { topic: "adCode", at: "2026-12-14T07:00:00.000Z", value: "adcode-Bcdefg1234567890_Bcdefg1234567890" },
+  ];
+  const answer = await formatCampaignEmailEvidence([], codes, async () => "", "@creator 发过投流码吗？");
+  assert.match(answer, /^发过。.*15:00 的邮件里发过投流码/);
+  assert.match(answer, /无法确认是否替换/);
+  assert.doesNotMatch(answer, /adcode-|回传/);
+});
+
+test("lets BIN summarize the approved special request without inserting the quote or time", async () => {
+  const answer = await generateSpecialRequestReply({
+    creator: "@alice", repliedAt: at, creatorMessage: "我可以周五发布。",
+    note: "重复摘要", status: "pending_brand",
+  }, async (messages, prompt) => {
+    assert.match(prompt, /需要决策/);
+    assert.match(messages[0].content, /我可以周五发布/);
+    assert.doesNotMatch(messages[0].content, /重复摘要|markers|slots/);
+    return "红人说周五可以发。建议确认是否接受。";
+  });
+  assert.equal(answer, "红人说周五可以发。建议确认是否接受。");
 });

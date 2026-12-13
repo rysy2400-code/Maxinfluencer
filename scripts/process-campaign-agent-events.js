@@ -25,6 +25,7 @@ import {
   buildCampaignUpdateMessageId,
   buildTraceIdFromInboundMessageId,
 } from "../lib/utils/timeline-ids.js";
+import { generateSpecialRequestReply } from "../lib/execution/creator-communication-reply.js";
 import { resolveInfluencerAgentUpdate } from "../lib/execution/stage-transition.js";
 import {
   normalizeCommissionPercent,
@@ -947,18 +948,22 @@ async function applyCreatorRepliedSpecialRequest(eventRow, payload) {
           : `@${influencerId}`;
         const sourceEmailEventId =
           payload.sourceEventId != null ? Number(payload.sourceEventId) : null;
-        const inboundAttachments =
-          sourceEmailEventId && !Number.isNaN(sourceEmailEventId)
-            ? await listInboundAttachmentsByEmailEventId(sourceEmailEventId)
-            : [];
+        const [inboundAttachments, emailRows] = sourceEmailEventId && Number.isSafeInteger(sourceEmailEventId)
+          ? await Promise.all([
+              listInboundAttachmentsByEmailEventId(sourceEmailEventId),
+              queryTikTok("SELECT COALESCE(received_at, created_at) AS replied_at FROM tiktok_influencer_email_events WHERE id = ?", [sourceEmailEventId]),
+            ])
+          : [[], []];
         const attachmentMarkers =
           buildInboundAttachmentMarkers(inboundAttachments);
-        const content =
-          payload.clarificationType === "delivery_requirement"
-            ? `【特殊请求 · 请补充交付要求】\n\n红人 ${handleHint} 提供了多个交付档位，但当前 Campaign 信息不足以判断应采用哪一档。\n\n红人报价：${creatorMessage}\n\n请明确具体交付形式后，Bin 将据此更新红人有效报价。\n\n执行侧摘要：${note}${attachmentMarkers}`
-            : specialRequestStatus === "resolved"
-            ? `【特殊请求已达成一致】\n\n红人 ${handleHint} 已同意本轮特殊请求。\n\n红人回复：${creatorMessage}\n\n执行侧摘要：${note}\n\n（未自动修改报价/条数，如需调整请在本对话中确认后再操作。）${attachmentMarkers}`
-            : `【特殊请求 · 待您决策】\n\n红人 ${handleHint} 已对本轮询问作出回复，需要您确认下一步。\n\n红人回复：${creatorMessage}\n\n执行侧摘要：${note}\n\n（未自动修改报价/条数；您可继续协商或在本对话中明确指示。）${attachmentMarkers}`;
+        const content = await generateSpecialRequestReply({
+          creator: handleHint,
+          repliedAt: emailRows[0]?.replied_at || eventRow.created_at,
+          creatorMessage,
+          note,
+          status: specialRequestStatus,
+          clarificationType: payload.clarificationType,
+        }) + attachmentMarkers;
         const result = await appendBinMessageToSession(sessionId, content);
         if (!result.success) {
           console.warn(
