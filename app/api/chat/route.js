@@ -3,6 +3,10 @@ import { AgentRouter } from "../../../lib/utils/agent-router.js";
 import { getAuthenticatedAdvertiserUser } from "../../../lib/auth/advertiser-auth-http.js";
 import { assertUserCanAccessSession } from "../../../lib/auth/session-access.js";
 
+import { getCampaignBySessionId } from "../../../lib/db/campaign-dao.js";
+import { isCampaignEmailHistoryQuestion, mentionedEmailCreators } from "../../../lib/chat/campaign-email-intent.js";
+import { queryCampaignCreatorEmail } from "../../../lib/tools/campaign-execution/query-campaign-creator-email.js";
+
 export const dynamic = "force-dynamic";
 
 export async function POST(req) {
@@ -45,6 +49,29 @@ export async function POST(req) {
           status: 400
         }
       );
+    }
+
+    // Safe to retry: this path can only query mail for the authenticated session.
+    if (body.readOnlyCampaignEmail === true) {
+      const last = messages.at(-1);
+      if (!sessionId || last?.role !== "user" || !isCampaignEmailHistoryQuestion(last.content)) {
+        return NextResponse.json({ error: "请在 Campaign 对话中 @ 红人查询本次合作邮件。" }, { status: 400 });
+      }
+      const creators = mentionedEmailCreators(last.content);
+      if (creators.length !== 1) {
+        return NextResponse.json({ reply: "请每次 @ 一位红人，方便核对对应的邮件。" });
+      }
+      const campaign = await getCampaignBySessionId(sessionId);
+      if (!campaign?.id) {
+        return NextResponse.json({ error: "该会话没有可查询的 Campaign。" }, { status: 404 });
+      }
+      const result = await queryCampaignCreatorEmail({ influencerId: creators[0] }, {
+        campaignId: campaign.id, sessionId, advertiserAuth: auth, lastUserMessage: last.content,
+      });
+      return NextResponse.json(result.success ? { reply: result.message } : { error: result.message }, {
+        status: result.success ? 200 : result.status || 503,
+        headers: { "Cache-Control": "no-store" },
+      });
     }
 
     // 如果启用流式传输，使用 SSE

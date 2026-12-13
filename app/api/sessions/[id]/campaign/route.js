@@ -45,15 +45,14 @@ export async function GET(req, { params }) {
     }
 
     // 修复：tiktok_campaign 已存在但会话 status 仍为 draft（侧栏仍显示在草稿区）
-    const session = access.session;
-    if (session?.status === "draft") {
-      await promoteSessionToPublished(sessionId, { campaignId: campaign.id });
-    }
+    const promoted = access.session?.status === "draft" &&
+      (await promoteSessionToPublished(sessionId, { campaignId: campaign.id })).success === true;
 
     return NextResponse.json({
       success: true,
       campaignId: campaign.id,
       sessionId: campaign.sessionId,
+      promoted,
       status: campaign.status,
       influencersPerDay: campaign.influencersPerDay,
     });

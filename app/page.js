@@ -47,6 +47,8 @@ import {
 import { formatDeliverablesSummary } from "../lib/execution/deliverables-resolution.js";
 import { InboundAttachmentCard } from "./inbound-attachment-card";
 import "./bin-chat-input.css";
+import { isCampaignEmailHistoryQuestion } from "../lib/chat/campaign-email-intent.js";
+import { requestReadOnlyCampaignEmail } from "../lib/chat/read-only-email-request.js";
 import { SafeMarkdown } from "./components/SafeMarkdown";
 import AccountBillingPanel from "./components/AccountBillingPanel";
 import AdminAccountPanel from "./components/AdminAccountPanel";
@@ -4048,8 +4050,11 @@ export default function HomePage() {
       if (reqId !== resolveCampaignRequestRef.current) return;
 
       if (!res.ok || !data.success || !data.campaignId) {
-        setResolvedCampaignId(null);
-        setResolvedCampaignStatus(null);
+        // Keep the bound Campaign visible through rate limits and transient failures.
+        if ([401, 403, 404].includes(res.status)) {
+          setResolvedCampaignId(null);
+          setResolvedCampaignStatus(null);
+        }
         return;
       }
 
@@ -4060,8 +4065,7 @@ export default function HomePage() {
           : "running";
       setResolvedCampaignId(dbCampaignId);
       setResolvedCampaignStatus(dbStatus);
-      loadCampaignSessions({ silent: true }).catch(() => {});
-
+      if (data.promoted) void loadCampaignSessions({ silent: true });
       if (isExecutionUiCampaignStatus(dbStatus)) {
         setContext((prev) => {
           const base = prev && typeof prev === "object" ? prev : {};
@@ -4090,34 +4094,35 @@ export default function HomePage() {
     } catch (e) {
       if (reqId === resolveCampaignRequestRef.current) {
         console.error("[HomePage] 解析 session campaign 失败:", e);
-        setResolvedCampaignId(null);
-        setResolvedCampaignStatus(null);
       }
     }
   }, []);
 
-  // 切换会话时按 DB 解析 tiktok_campaign；已发布列表元数据用于切换瞬间乐观展示
+  // Re-resolve only when the selected session or its Campaign metadata changes.
+  const selectedPublishedSession = publishedSessions.find((item) => item.id === currentSessionId);
+  const selectedPublishedCampaignId = selectedPublishedSession?.campaignId;
+  const selectedPublishedCampaignStatus = selectedPublishedSession?.campaignStatus;
   useEffect(() => {
     if (sessionSwitchingRef.current) return;
     if (!currentSessionId) {
+      resolveCampaignRequestRef.current += 1;
       setResolvedCampaignId(null);
       setResolvedCampaignStatus(null);
       resolveCampaignSessionRef.current = null;
       return;
     }
-    const pub = publishedSessions.find((s) => s.id === currentSessionId);
     if (
-      pub?.campaignId &&
-      isExecutionUiCampaignStatus(pub.campaignStatus || "running")
+      selectedPublishedCampaignId &&
+      isExecutionUiCampaignStatus(selectedPublishedCampaignStatus || "running")
     ) {
-      setResolvedCampaignId(String(pub.campaignId));
-      setResolvedCampaignStatus(pub.campaignStatus || "running");
-    } else if (!pub) {
+      setResolvedCampaignId(String(selectedPublishedCampaignId));
+      setResolvedCampaignStatus(selectedPublishedCampaignStatus || "running");
+    } else if (resolveCampaignSessionRef.current !== currentSessionId) {
       setResolvedCampaignId(null);
       setResolvedCampaignStatus(null);
     }
     refreshSessionCampaignFromDb(currentSessionId);
-  }, [currentSessionId, refreshSessionCampaignFromDb, publishedSessions]);
+  }, [currentSessionId, refreshSessionCampaignFromDb, selectedPublishedCampaignId, selectedPublishedCampaignStatus]);
 
   // 切换 session 时立即清空工作笔记，避免 resolvedCampaignId 滞后期间仍展示/回填上一份 campaign
   useEffect(() => {
@@ -4726,21 +4731,23 @@ export default function HomePage() {
         subTab && stageKey === "pendingDraft" ? `${stageKey}:${subTab}` : stageKey;
       const requestKey = `${cid}:${pageKey}`;
       const boundSessionId = executionCampaignSessionRef.current;
-      if (!append) executionRequestRef.current.get(requestKey)?.controller.abort();
-      const controller = new AbortController();
-      const requestId = ++executionRequestSequenceRef.current;
-      executionRequestRef.current.set(requestKey, { controller, requestId });
+      const pending = executionRequestRef.current.get(requestKey);
+      if (quiet && pending) return;
       const cachedStatus = executionCacheRef.current.get(cid)?.data;
       const currentStatus = executionStatus?.campaignId === cid ? executionStatus : cachedStatus;
       const cursor = append
         ? currentStatus?.page?.nextCursorByStage?.[pageKey] || null
         : null;
       if (append && !cursor) return;
+      if (!append) pending?.controller.abort();
+      const controller = new AbortController();
+      const requestId = ++executionRequestSequenceRef.current;
+      executionRequestRef.current.set(requestKey, { controller, requestId });
       if (append) executionPagingInFlightRef.current = true;
       try {
         if (append) setExecutionLoadingMore(true);
         else if (!quiet) setExecutionLoading(true);
-        setExecutionError(null);
+        if (!quiet) setExecutionError(null);
         const q = new URLSearchParams({
           stage: stageKey,
           limit: "40",
@@ -4774,9 +4781,10 @@ export default function HomePage() {
         });
       } catch (e) {
         if (e?.name === "AbortError") return;
-        if (resolvedCampaignIdRef.current !== cid) return;
+        if (resolvedCampaignIdRef.current !== cid ||
+          executionRequestRef.current.get(requestKey)?.requestId !== requestId) return;
         console.error("[HomePage] 获取执行进度失败:", e);
-        setExecutionError(e.message || "获取执行进度失败");
+        if (!quiet) setExecutionError(e.message || "获取执行进度失败");
       } finally {
         const activeRequest = executionRequestRef.current.get(requestKey);
         if (activeRequest?.requestId !== requestId) return;
@@ -4921,7 +4929,7 @@ export default function HomePage() {
 
   useEffect(() => {
     if (!resolvedCampaignId || !isExecutionPhaseGlobal) return;
-    if (activeExecutionStage === "analyzed") return;
+    if (activeExecutionStage === "analyzed" || executionError) return;
     if (executionLocateStageRef.current === activeExecutionStage) return;
     const total = executionStatus?.totalByStage?.[activeExecutionStage] ?? 0;
     const loaded =
@@ -4948,6 +4956,7 @@ export default function HomePage() {
     isExecutionPhaseGlobal,
     executionStatus,
     executionLoading,
+    executionError,
     loadExecutionStatusPage,
   ]);
 
@@ -5736,7 +5745,7 @@ export default function HomePage() {
         const drafts = draftData.sessions || [];
         const published = publishedData.success ? (publishedData.sessions || []) : [];
         setCampaignSessions(drafts);
-        setPublishedSessions(published);
+        if (publishedData.success) setPublishedSessions(published);
         if (!silent) setLoadingSessions(false);
         return { ok: true, drafts, published };
       }
@@ -6147,10 +6156,6 @@ export default function HomePage() {
     setActiveExecutionStage(nextStage);
 
     const cached = executionCacheRef.current.get(campaignId);
-    const cacheIsFresh =
-      cached &&
-      Date.now() - (cached.fetchedAtByStage?.[nextStage === "analyzed" ? "contacted" : nextStage] || 0) <=
-        EXECUTION_CACHE_TTL_MS;
     setExecutionStatus(cached?.data || null);
     setExecutionError(null);
     setExecutionLoading(!cached?.data);
@@ -6171,7 +6176,7 @@ export default function HomePage() {
 
     void loadExecutionStatusPage(nextStage === "analyzed" ? "contacted" : nextStage, {
       campaignId,
-      quiet: Boolean(cacheIsFresh),
+      quiet: Boolean(cached?.data),
     });
   }, [resolvedCampaignId, isExecutionPhaseGlobal]);
 
@@ -6869,7 +6874,14 @@ export default function HomePage() {
     let chatContext = context;
     let baseMessages = messages;
 
-    if (sessionIdForChat) {
+    const readOnlyEmail = Boolean(
+      sessionIdForChat &&
+      executionCampaignSessionRef.current === sessionIdForChat &&
+      resolvedCampaignIdRef.current &&
+      isCampaignEmailHistoryQuestion(displayContent)
+    );
+    const useBoundMessages = readOnlyEmail && messagesBoundSessionIdRef.current === sessionIdForChat;
+    if (sessionIdForChat && !useBoundMessages) {
       try {
         const bundle = await fetchSessionBundleFromServer(sessionIdForChat);
         baseMessages = bundle.messages;
@@ -7040,7 +7052,10 @@ export default function HomePage() {
         }, 1000);
       };
 
-      const res = await fetch("/api/chat", {
+      const emailResult = readOnlyEmail
+        ? await requestReadOnlyCampaignEmail(sessionIdForChat, userMessage)
+        : null;
+      const res = emailResult ? null : await fetch("/api/chat", {
         method: "POST",
         credentials: "include",
         headers: {
@@ -7054,18 +7069,20 @@ export default function HomePage() {
         })
       });
 
-      if (!res.ok) {
+      if (res && !res.ok) {
         const errorData = await res.json().catch(() => ({}));
         throw new Error(errorData.error || "请求失败");
       }
 
       // 检查是否是流式响应
-      const contentType = res.headers.get("content-type");
+      const contentType = res?.headers.get("content-type");
       if (contentType && contentType.includes("text/event-stream")) {
         // 流式接收数据
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
+        let receivedComplete = false;
+        let streamError = null;
 
         while (true) {
           const { done, value } = await reader.read();
@@ -7161,6 +7178,7 @@ export default function HomePage() {
                     }
                   }
                 } else if (data.type === "complete") {
+                  receivedComplete = true;
                   const finalMessages = applyChatDraft((prev) => {
                     const updated = [...prev];
                     if (updated[assistantMessageIndex]) {
@@ -7234,7 +7252,7 @@ export default function HomePage() {
                     );
                   }
                 } else if (data.type === "error") {
-                  throw new Error(data.data.error);
+                  streamError = data.data?.error || "对话请求失败。";
                 }
               } catch (parseError) {
                 console.error("解析SSE数据失败:", parseError);
@@ -7242,9 +7260,9 @@ export default function HomePage() {
             }
           }
         }
+        if (!receivedComplete) throw new Error(streamError || "对话连接中断，未收到完整回复。");
       } else {
-        // 非流式响应（兼容旧版本）
-        const data = await res.json();
+        const data = emailResult || await res.json();
 
         if (data && data.reply) {
           const finalMessages = applyChatDraft((prev) => {
@@ -7304,13 +7322,11 @@ export default function HomePage() {
       
       // 检查是否是网络错误或连接错误（可能是刷新页面导致的）
       const isNetworkError = err.name === 'TypeError' && 
-                            (err.message.includes('fetch') || err.message.includes('network') || err.message.includes('Failed to fetch'));
+                            /fetch|network|load failed/i.test(err.message || "");
       
       // 检查消息是否已经有内容（可能是从 localStorage 恢复的）
       const currentMessage = messages[assistantMessageIndex];
-      const hasContent = currentMessage?.content || 
-                        (currentMessage?.thinking?.steps?.length > 0) ||
-                        (currentMessage?.thinking?.browserSteps?.length > 0);
+      const hasContent = Boolean(currentMessage?.content);
       
       // 如果是网络错误且消息已有内容，可能是刷新导致的，不显示错误
       if (isNetworkError && hasContent) {
@@ -7331,13 +7347,11 @@ export default function HomePage() {
       const patchAssistantError = (prev) => {
         const updated = [...prev];
         if (updated[assistantMessageIndex]) {
-          const msgHasContent =
-            updated[assistantMessageIndex].content ||
-            (updated[assistantMessageIndex].thinking?.steps?.length > 0);
+          const msgHasContent = Boolean(updated[assistantMessageIndex].content);
           if (!msgHasContent) {
             updated[assistantMessageIndex] = {
               ...updated[assistantMessageIndex],
-              content: `抱歉，服务暂时出现问题：${err.message}。请稍后再试。`,
+              content: isNetworkError ? "对话连接中断，请稍后再试。" : err.message || "服务暂时出现问题，请稍后再试。",
               createdAt: chatMessageCompletedAt(),
             };
           }
@@ -10369,7 +10383,7 @@ export default function HomePage() {
                           gap: 8
                         }}
                       >
-                          {executionLoading ? (
+                          {executionLoading && (!executionStatus || visibleExecutionItems.length === 0) ? (
                             <div
                               style={{
                                 fontSize: 12,
@@ -10380,7 +10394,7 @@ export default function HomePage() {
                             >
                               加载执行进度中…
                             </div>
-                          ) : executionError ? (
+                          ) : executionError && (!executionStatus || visibleExecutionItems.length === 0) ? (
                             <div
                               style={{
                                 fontSize: 12,
