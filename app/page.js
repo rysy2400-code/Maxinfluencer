@@ -4931,21 +4931,26 @@ export default function HomePage() {
     if (!resolvedCampaignId || !isExecutionPhaseGlobal) return;
     if (activeExecutionStage === "analyzed" || executionError) return;
     if (executionLocateStageRef.current === activeExecutionStage) return;
+    const cachedPages = executionCacheRef.current.get(resolvedCampaignId)?.fetchedAtByStage;
+    const needsFirstPage = (pageKey, loaded, total) =>
+      !cachedPages?.[pageKey] && loaded === 0 && total > 0 &&
+      !executionRequestRef.current.has(`${resolvedCampaignId}:${pageKey}`);
     const total = executionStatus?.totalByStage?.[activeExecutionStage] ?? 0;
     const loaded =
       activeExecutionStage === "pendingSample"
         ? (executionStatus?.columns?.pendingShippingAddress?.length ?? 0) +
           (executionStatus?.columns?.pendingSample?.length ?? 0)
         : executionStatus?.columns?.[activeExecutionStage]?.length ?? 0;
-    if (activeExecutionStage !== "pendingDraft" && loaded === 0 && total > 0 && !executionLoading) {
+    if (activeExecutionStage !== "pendingDraft" && !executionLoading &&
+      needsFirstPage(activeExecutionStage, loaded, total)) {
       void loadExecutionStatusPage(activeExecutionStage);
     }
     if (activeExecutionStage === "pendingDraft" && !executionLoading) {
       for (const subTab of ["script", "video"]) {
         const colKey = subTab === "script" ? "pendingDraftScript" : "pendingDraftVideo";
-        const subTotal = executionStatus?.totalByStage?.[subTab === "script" ? "pendingDraftScript" : "pendingDraftVideo"] ?? 0;
+        const subTotal = executionStatus?.totalByStage?.[colKey] ?? 0;
         const subLoaded = executionStatus?.columns?.[colKey]?.length ?? 0;
-        if (subLoaded === 0 && subTotal > 0) {
+        if (needsFirstPage(`pendingDraft:${subTab}`, subLoaded, subTotal)) {
           void loadExecutionStatusPage("pendingDraft", { subTab });
         }
       }
@@ -4966,7 +4971,8 @@ export default function HomePage() {
   useEffect(() => {
     const cid = resolvedCampaignId;
     if (!cid || !isExecutionPhaseGlobal || executionLoading) return undefined;
-    const cachedStatus = executionCacheRef.current.get(cid)?.data;
+    const cached = executionCacheRef.current.get(cid);
+    const cachedStatus = cached?.data;
     const pendingStages = [
       { stage: "pendingPrice" },
       { stage: "pendingSample" },
@@ -4995,6 +5001,7 @@ export default function HomePage() {
           : cachedStatus?.columns?.[colKey]?.length || 0;
       return (
         stage !== activeExecutionStage &&
+        !cached?.fetchedAtByStage?.[pageKey] &&
         loaded === 0 &&
         (cachedStatus?.totalByStage?.[totalKey] || 0) > 0 &&
         // 已在该 stage 的请求在途时不重复发起（并行预取下会同时有多个在途请求）
