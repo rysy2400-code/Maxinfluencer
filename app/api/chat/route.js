@@ -30,6 +30,7 @@ export async function POST(req) {
       advertiserId: auth.advertiserId,
       advertiserUserId: auth.advertiserUserId,
       isAdmin: auth.isAdmin,
+      isActingAs: auth.isActingAs,
       companyName: auth.companyName,
     };
     const context = sessionId
