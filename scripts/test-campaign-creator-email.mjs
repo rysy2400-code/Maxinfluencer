@@ -399,7 +399,7 @@ test("does not infer a release context or replacement for independently supplied
 
 test("lets BIN summarize the approved special request without inserting the quote or time", async () => {
   const answer = await generateSpecialRequestReply({
-    creator: "@alice", repliedAt: at, creatorMessage: "我可以周五发布。",
+    creator: "[EXEC:@alice]", repliedAt: at, creatorMessage: "我可以周五发布。",
     note: "重复摘要", status: "pending_brand",
   }, async (messages, prompt) => {
     assert.match(prompt, /需要决策/);
@@ -407,5 +407,5 @@ test("lets BIN summarize the approved special request without inserting the quot
     assert.doesNotMatch(messages[0].content, /重复摘要|markers|slots/);
     return "红人说周五可以发。建议确认是否接受。";
   });
-  assert.equal(answer, "红人说周五可以发。建议确认是否接受。");
+  assert.equal(answer, "红人 [EXEC:@alice] 说周五可以发。建议确认是否接受。");
 });

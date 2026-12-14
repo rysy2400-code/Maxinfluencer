@@ -945,7 +945,7 @@ async function applyCreatorRepliedSpecialRequest(eventRow, payload) {
         }
         const handleHint = tiktokUsername
           ? formatExecInfluencerMention(tiktokUsername)
-          : `@${influencerId}`;
+          : null;
         const sourceEmailEventId =
           payload.sourceEventId != null ? Number(payload.sourceEventId) : null;
         const [inboundAttachments, emailRows] = sourceEmailEventId && Number.isSafeInteger(sourceEmailEventId)
