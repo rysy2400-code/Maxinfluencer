@@ -1590,6 +1590,11 @@ Return only JSON: {"brandInquiry":boolean,"hasCreator":boolean,"hasCampaign":boo
   await markEventStatus(event.id, "succeeded");
 }
 
+function canonicalEmailConversationId(influencerId, executions) {
+  return cleanId(executions.find((execution) => execution.platformInfluencerId)?.platformInfluencerId) ||
+    cleanId(influencerId);
+}
+
 async function handleForwardedDraft(event) {
   if (!event.influencer_id || String(event.to_email || "").toLowerCase() !== REPLY_HANDOFF_MAILBOX ||
       /^(?:auto-submitted:\s*(?!no\b)\S|list-id:)/im.test(event.raw_headers || "")) return false;
@@ -1619,6 +1624,9 @@ async function handleForwardedDraft(event) {
   const influencer = await getInfluencerById(event.influencer_id);
   if (influencer?.contactStatus === "do_not_contact") return true;
 
+  const executions = await fetchActiveExecutionsForInfluencer(event.influencer_id);
+  const conversationId = canonicalEmailConversationId(event.influencer_id, executions);
+  const conversationHistory = await loadConversationHistoryForInfluencer(conversationId, 20);
   const context = await resolveInfluencerThreadMailContext({
     influencerId: event.influencer_id,
     influencer,
@@ -1633,6 +1641,7 @@ async function handleForwardedDraft(event) {
       forwardedCorrespondence: forwarded?.correspondence ?? null,
       previousDraft: previousDraft?.body_text ?? null,
       creatorBusinessProfile: influencer?.businessProfileMarkdown ?? null,
+      conversationHistory,
     }),
   }], influencerAgentIdentityPrompt + "\n" + forwardedDraftGuidance, {
     maxTokens: 1600, timeoutMs: 30000, enableThinking: false, reasoningEnabled: false,
@@ -1742,9 +1751,7 @@ export async function processInfluencerEmailEvent(event, { alreadyClaimed = fals
   const executions = await fetchActiveExecutionsForInfluencer(
     event.influencer_id
   );
-  const canonicalEventInfluencerId =
-    cleanId(executions.find((e) => e.platformInfluencerId)?.platformInfluencerId) ||
-    cleanId(event.influencer_id);
+  const canonicalEventInfluencerId = canonicalEmailConversationId(event.influencer_id, executions);
 
   const conversationHistory = await loadConversationHistoryForInfluencer(
     canonicalEventInfluencerId,
@@ -1944,7 +1951,7 @@ export async function processInfluencerEmailEvent(event, { alreadyClaimed = fals
   });
   let maintenance;
   if (gmailIntent && gmailRoute) {
-    const result = await executeBinGmailEvent(event, { ...gmailRoute, instruction, intent: gmailIntent, lookup: decision.gmailLookup?.kind === "search" ? decision.gmailLookup : null, unified: true },
+    const result = await executeBinGmailEvent(event, { ...gmailRoute, instruction, intent: gmailIntent, creatorBusinessProfile: influencerRow ? seededBusinessProfileMarkdown : undefined, lookup: decision.gmailLookup?.kind === "search" ? decision.gmailLookup : null, unified: true },
       async (verifiedInstruction) => {
         const alreadySaved = event.message_id && influencerRow?.businessProfileSourceMessageId === event.message_id;
         if (alreadySaved && decision.profileDelta) decision.profileDelta.hasProfileUpdate = false;
@@ -1955,7 +1962,8 @@ export async function processInfluencerEmailEvent(event, { alreadyClaimed = fals
         const note = [campaignGmailNote(decision, executions, verifiedInstruction),
           (alreadySaved || maintenance.profile?.saved) ? ["已更新红人商务资料。", ...changes].join("\n") : ""]
           .filter(Boolean).join("\n\n");
-        return { intent: gmailIntent, maintenance: { note, stopProcessing: maintenance.stopProcessing } };
+        return { intent: gmailIntent, maintenance: { note, stopProcessing: maintenance.stopProcessing,
+          creatorBusinessProfile: maintenance.profile?.saved ? maintenance.profile.profileMarkdown : undefined } };
       });
     if (!result?.verified) {
       await markEventStatus(event.id, "succeeded", null);

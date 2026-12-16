@@ -469,6 +469,17 @@ test("daily brand follow-ups paginate, preserve projects and reuse drafts on ret
   assert.equal(requestedLookbackDays("最近三天"), 3);
   assert.equal(requestedLookbackDays("in the past three days"), 3);
   const stored = new Map();
+  const creatorProfile = "## Public Rates\n- YouTube integration USD 1,500";
+  let profileReads = 0;
+  t.mock.method(pool, "getConnection", async () => ({
+    query: async ({ sql, values }) => {
+      assert.match(sql, /SELECT \* FROM tiktok_influencer/);
+      profileReads++;
+      assert.deepEqual(values, ["fixture"]);
+      return [[{ influencer_id: "fixture", business_profile_markdown: creatorProfile }]];
+    },
+    release() {},
+  }));
   t.mock.method(pool, "query", async ({ sql, values }) => {
     if (sql.startsWith("SELECT gmail_thread_id")) return [[...stored.values()]];
     assert.match(sql, /VALUES \(\?,\?,\?,\?,'pending'/);
@@ -490,6 +501,7 @@ test("daily brand follow-ups paginate, preserve projects and reuse drafts on ret
     if (url.hostname === "example.com") {
       classified++;
       const data = JSON.parse(JSON.parse(options.body).messages[1].content);
+      assert.equal(data.creatorBusinessProfile, creatorProfile);
       const title = data.messages.at(-1).subject;
       const result = title === "Newsletter" ? { kind: "unrelated" } : {
         kind: "brand", brand: "Northstar", summary: title + " 的授权待品牌确认。",
@@ -528,6 +540,7 @@ test("daily brand follow-ups paginate, preserve projects and reuse drafts on ret
   const missingZone = await prepareDailyBrandFollowups("token", connection, mail, "查今天所有品牌并起草", []);
   assert.equal(missingZone.needsTimezone, true);
   const first = await prepareDailyBrandFollowups("token", connection, mail, instruction, []);
+  assert.equal(profileReads, 1);
   assert.match(first.note, /1 封跟进草稿.*\n.*Northstar project A/s);
   assert.match(first.note, /只覆盖了部分邮件/);
   breakSecondPage = false;
@@ -569,6 +582,7 @@ test("a progress report and its draft share the selected thread and saved reply 
   const latest = message("latest", partner, owner, "USD 1,500 for the video. We can confirm the rate, but no payment schedule yet.");
   let searches = 0, threadReads = 0;
   const draftRows = [];
+  const creatorProfile = "## Public Rates\n- YouTube integration USD 1,500";
   t.mock.method(pool, "query", async ({sql, values}) => {
     assert.match(sql, /INSERT IGNORE INTO influencer_gmail_replies/);
     draftRows.push(values);
@@ -578,6 +592,7 @@ test("a progress report and its draft share the selected thread and saved reply 
     const url = new URL(target);
     if (url.hostname === "example.com") {
       const input = JSON.parse(JSON.parse(options.body).messages[1].content);
+      if (input.context) assert.equal(input.creatorBusinessProfile, creatorProfile);
       const result = input.context ? { body: "Could you confirm the payment schedule?" } :
         { answer: "Northstar confirmed USD 1,500. The payment schedule is still open." };
       return Response.json({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(result) } }] });
@@ -595,7 +610,8 @@ test("a progress report and its draft share the selected thread and saved reply 
     return Response.json(latest);
   });
   const result = await handleMailTool("token", { influencer_id: "fixture", email: owner }, message("command", owner, "bin@binfluencer.xyz", "Follow up"),
-    { kind: "reply", q: "Northstar", includeProgress: true, unified: true }, "Check Northstar's progress and draft a follow-up.");
+    { kind: "reply", q: "Northstar", includeProgress: true, unified: true }, "Check Northstar's progress and draft a follow-up.",
+    { creatorBusinessProfile: creatorProfile });
   assert.equal(result.drafted, true);
   assert.match(result.note, /1,500.*payment schedule is still open/);
   assert.equal(searches, 1);
