@@ -1,3 +1,4 @@
+import { parseForwardedCreatorMail } from "../lib/email/forwarded-creator-mail.js";
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import dotenv from "dotenv";
@@ -34,6 +35,11 @@ export async function routePreviewGmailEvent(event) {
   const access = gmailAccess();
   const pinnedId = access.owners.get(email);
   const normalized = pinnedId ? { ...event, influencer_id: pinnedId } : event;
+  if (normalized.influencer_id && parseForwardedCreatorMail(normalized.subject, normalized.body_text)) {
+    const { processInfluencerEmailEvent } = await import("./process-influencer-email-events.js");
+    await processInfluencerEmailEvent(normalized, { alreadyClaimed: true, preparedGmailRoute: false });
+    return { finalized: true };
+  }
   const { handleGmailTrialResponse } = await import("../lib/gmail/trial-interest.js");
   if (await handleGmailTrialResponse(normalized)) return true;
   const route = await handleBinGmailEvent(normalized, { unified: true });

@@ -1,3 +1,4 @@
+import { forwardedCreatorMailBody } from "../lib/email/forwarded-creator-mail.js";
 import { setTimeout as delay } from "node:timers/promises";
 /**
  * 轮询企业邮箱收件箱的脚本
@@ -242,7 +243,7 @@ async function pollOnce(allAccounts, sharedAccount, connectedClient, minUid, onS
         });
         influencerId = deep?.influencerId || null;
       }
-      const cleanedBody = extractLatestReply(msg.bodyText || "");
+      const cleanedBody = forwardedCreatorMailBody(msg.subject, msg.bodyText) ?? extractLatestReply(msg.bodyText || "");
 
       // 归属失败：退信直接跳过；真实邮件进“待确认队列”，不进入 LLM 处理
       const bounce = isBounceEmail(msg.from, msg.subject);

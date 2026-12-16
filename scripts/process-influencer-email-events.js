@@ -1,3 +1,4 @@
+import { cleanForwardedDraft, forwardedDraftGuidance, parseForwardedCreatorMail } from "../lib/email/forwarded-creator-mail.js";
 import { ensureGmailTrialOffer } from "../lib/gmail/trial-offer.js";
 import { looksLikeReviewReply } from "../lib/gmail/draft-review.js";
 import { setTimeout as delay } from "node:timers/promises";
@@ -624,6 +625,7 @@ async function sendOrDraftReplyEmail({
   traceId,
   inboundMessageId = null,
   businessProfileMailStep = null,
+  messageId,
 }) {
   const fromEmail =
     fromAccount.email ||
@@ -672,6 +674,7 @@ async function sendOrDraftReplyEmail({
       subject,
       text: bodyText,
       headers,
+      messageId,
     });
   } catch (err) {
     sendErr = err;
@@ -711,7 +714,9 @@ async function handleOutboundEmails(decision, event, executions) {
     const ctx = await resolveInfluencerThreadMailContext({
       influencerId,
       influencer: influencerRow,
-      preferredInReplyToMessageId: email.inReplyTo || event.message_id || null,
+      preferredInReplyToMessageId: event.message_id || null,
+      replyToOldThreadFor: to,
+      inboundSubject: event.subject,
     });
     const fromAccount = ctx.fromAccount;
 
@@ -1590,6 +1595,94 @@ Return only JSON: {"brandInquiry":boolean,"hasCreator":boolean,"hasCampaign":boo
   await markEventStatus(event.id, "succeeded");
 }
 
+async function handleForwardedDraft(event) {
+  if (!event.influencer_id || String(event.to_email || "").toLowerCase() !== REPLY_HANDOFF_MAILBOX ||
+      /^(?:auto-submitted:\s*(?!no\b)\S|list-id:)/im.test(event.raw_headers || "")) return false;
+
+  const forwarded = parseForwardedCreatorMail(event.subject, event.body_text);
+  const instruction = replyText(event.body_text || "");
+  if (isLikelyAutoReply(event.subject, forwarded?.instruction ?? instruction)) return false;
+  const draftFollowup = /\b(?:draft|edit|revise|rewrite|change|shorten|send it|send this)\b|草稿|改成|修改|改一下|重写|直接发|发吧/i.test(instruction);
+  let previousDraft = null;
+  if (!forwarded && event.in_reply_to && draftFollowup) {
+    [previousDraft] = await queryTikTok(
+      `SELECT body_text FROM tiktok_influencer_conversation_messages
+        WHERE influencer_id=? AND to_email=? AND message_id=? AND source_type='forwarded_email_draft' LIMIT 1`,
+      [event.influencer_id, event.from_email, normalizeMessageIdForHeader(event.in_reply_to)]
+    );
+  }
+  if (!forwarded && !previousDraft) return false;
+
+  const messageId = `<forwarded-draft-${event.id}@binfluencer.xyz>`;
+  if (!DRY_RUN) {
+    const [delivered] = await queryTikTok(
+      "SELECT 1 FROM tiktok_influencer_conversation_messages WHERE influencer_id=? AND message_id=? AND source_type='forwarded_email_draft' LIMIT 1",
+      [event.influencer_id, messageId]
+    );
+    if (delivered) return true;
+  }
+  const influencer = await getInfluencerById(event.influencer_id);
+  if (influencer?.contactStatus === "do_not_contact") return true;
+
+  const context = await resolveInfluencerThreadMailContext({
+    influencerId: event.influencer_id,
+    influencer,
+    preferredInReplyToMessageId: event.message_id,
+    replyToOldThreadFor: event.from_email,
+    inboundSubject: event.subject,
+  });
+  const body = cleanForwardedDraft(await callDeepSeekLLM([{
+    role: "user",
+    content: JSON.stringify({
+      creatorInstruction: forwarded?.instruction ?? instruction,
+      forwardedCorrespondence: forwarded?.correspondence ?? null,
+      previousDraft: previousDraft?.body_text ?? null,
+    }),
+  }], influencerAgentIdentityPrompt + "\n" + forwardedDraftGuidance, {
+    maxTokens: 1600, timeoutMs: 30000, enableThinking: false, reasoningEnabled: false,
+  }));
+  if (!body) throw new Error("Forwarded mail draft was empty");
+  if (DRY_RUN) {
+    console.log("[Replay] Forwarded email draft", { subject: context.subjectForSend, parent: context.inReplyTo, body });
+    return true;
+  }
+  const { result, drafted, sendErr, fromEmail } = await sendOrDraftReplyEmail({
+    influencerId: event.influencer_id,
+    fromAccount: context.fromAccount,
+    toEmail: event.from_email,
+    subject: context.subjectForSend,
+    bodyText: body,
+    headers: {
+      "In-Reply-To": context.inReplyTo,
+      References: context.references,
+      "Auto-Submitted": "auto-replied",
+    },
+    messageId,
+    sourceEventId: event.id,
+    traceId: buildTraceIdFromInboundMessageId(event.message_id),
+    inboundMessageId: context.inReplyTo,
+  });
+  if (sendErr) throw sendErr;
+  if (!drafted) {
+    await logConversationMessage({
+      influencerId: event.influencer_id,
+      direction: "bin",
+      channel: "email",
+      fromEmail,
+      toEmail: event.from_email,
+      subject: context.subjectForSend,
+      bodyText: body,
+      messageId: result?.messageId || messageId,
+      sourceType: "forwarded_email_draft",
+      sourceEventTable: "tiktok_influencer_email_events",
+      sourceEventId: event.id,
+      sentAt: new Date(),
+      payload: { status: "succeeded", inReplyTo: context.inReplyTo, requestMessageId: event.message_id },
+    });
+  }
+  return true;
+}
+
 export async function processInfluencerEmailEvent(event, { alreadyClaimed = false, preparedGmailRoute } = {}) {
   if (!DRY_RUN && !alreadyClaimed) {
     const claim = await queryTikTok(
@@ -1598,6 +1691,16 @@ export async function processInfluencerEmailEvent(event, { alreadyClaimed = fals
       [event.id, event.influencer_id]
     );
     if (!claim.affectedRows) return;
+  }
+  try {
+    if (await handleForwardedDraft(event)) {
+      if (!DRY_RUN) await markEventStatus(event.id, "succeeded", null);
+      return;
+    }
+  } catch (err) {
+    if (DRY_RUN) throw err;
+    await requeueOrFailEmailEvent(event, `转发邮件起草失败: ${err?.message || String(err)}`);
+    return;
   }
   if (!alreadyClaimed) {
     for (const handler of [handleProductFeedback, handleGmailTrialResponse]) {
