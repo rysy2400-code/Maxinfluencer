@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 import { AgentRouter } from "../../../lib/utils/agent-router.js";
 import { getAuthenticatedAdvertiserUser } from "../../../lib/auth/advertiser-auth-http.js";
@@ -6,9 +6,6 @@ import { assertUserCanAccessSession } from "../../../lib/auth/session-access.js"
 
 import { appendCampaignEmailRound } from "../../../lib/db/campaign-session-dao.js";
 import { findCampaignEmailRound } from "../../../lib/chat/session-messages.js";
-import { getCampaignBySessionId } from "../../../lib/db/campaign-dao.js";
-import { isCampaignEmailHistoryQuestion, mentionedEmailCreators } from "../../../lib/chat/campaign-email-intent.js";
-import { queryCampaignCreatorEmail } from "../../../lib/tools/campaign-execution/query-campaign-creator-email.js";
 
 export const dynamic = "force-dynamic";
 
@@ -56,46 +53,25 @@ export async function POST(req) {
       );
     }
 
-    // No creator-facing side effects. A stable turn ID also makes transcript writes retry-safe.
     if (body.readOnlyCampaignEmail === true) {
-      const last = messages.at(-1);
-      if (!sessionId || last?.role !== "user" || !isCampaignEmailHistoryQuestion(last.content)) {
-        return NextResponse.json({ error: "请在 Campaign 对话中 @ 红人查询本次合作邮件。" }, { status: 400 });
-      }
-      const turnId = typeof body.turnId === "string" && /^[a-f0-9-]{36}$/i.test(body.turnId)
-        ? body.turnId
-        : typeof last.createdAt === "string"
-          ? createHash("sha256").update(JSON.stringify([sessionId, last.createdAt, last.content])).digest("hex").slice(0, 36)
-          : randomUUID();
-      const respond = (turn) => NextResponse.json({ reply: turn.assistantMessage.content, ...turn }, {
-        headers: { "Cache-Control": "no-store" },
-      });
-      const saved = findCampaignEmailRound(sessionAccess?.messages, turnId);
-      if (saved) {
-        return saved.userMessage.content === last.content
-          ? respond(saved)
-          : NextResponse.json({ error: "此查询请求标识已经使用。" }, { status: 409 });
-      }
-
-      const creators = mentionedEmailCreators(last.content);
-      const campaign = await getCampaignBySessionId(sessionId);
-      if (!campaign?.id) {
-        return NextResponse.json({ error: "该会话没有可查询的 Campaign。" }, { status: 404 });
-      }
-      const result = creators.length !== 1
-        ? { success: true, message: "请每次 @ 一位红人，方便核对对应的邮件。" }
-        : await queryCampaignCreatorEmail({ influencerId: creators[0] }, {
-            campaignId: campaign.id, sessionId, advertiserAuth: auth, lastUserMessage: last.content,
-          });
-      if (!result.success) {
-        return NextResponse.json({ error: result.message }, {
-          status: result.status || 503, headers: { "Cache-Control": "no-store" },
-        });
-      }
-
-      const round = await appendCampaignEmailRound(sessionId, turnId, last.content, result.message);
-      return respond(round);
+      return NextResponse.json({ error: "请刷新页面后重新发送，让 BIN 识别本轮意图。" }, { status: 409 });
     }
+
+    const last = messages.at(-1);
+    const turnId = typeof body.turnId === "string" && /^[a-f0-9-]{36}$/i.test(body.turnId)
+      ? body.turnId : randomUUID();
+    const saved = findCampaignEmailRound(sessionAccess?.messages, turnId);
+    if (saved && saved.userMessage.content !== last?.content) {
+      return NextResponse.json({ error: "此查询请求标识已经使用。" }, { status: 409 });
+    }
+    const finish = async (result) => {
+      if (!sessionId || last?.role !== "user" || typeof last.content !== "string" ||
+          result.thinking?.subAgentResult?.action !== "query_campaign_creator_email" ||
+          !result.thinking.subAgentResult.success) return result;
+      const round = await appendCampaignEmailRound(sessionId, turnId, last.content, result.reply);
+      return { ...result, reply: round.assistantMessage.content, ...round };
+    };
+    const replay = saved && { reply: saved.assistantMessage.content, ...saved };
 
     // 如果启用流式传输，使用 SSE
     if (stream) {
@@ -128,23 +104,19 @@ export async function POST(req) {
           try {
             // 使用 Agent Router 处理消息，传入回调函数实时发送更新
             const router = new AgentRouter();
-            const result = await router.process(messages, context, (payload) => {
+            const result = replay || await finish(await router.process(messages, context, (payload) => {
               // 截图单独事件发送，避免大 base64 混在 thinking 里导致前端解析失败
               if (payload && payload.type === "screenshot") {
                 send({ type: "screenshot", data: payload.data });
                 return;
               }
               send({ type: "thinking", data: payload });
-            });
+            }));
 
             // 发送最终结果
             send({
               type: "complete",
-              data: {
-                reply: result.reply,
-                context: result.context,
-                thinking: result.thinking,
-              },
+              data: result,
             });
 
             isClosed = true;
@@ -182,13 +154,9 @@ export async function POST(req) {
     } else {
       // 非流式传输（兼容旧版本）
       const router = new AgentRouter();
-      const result = await router.process(messages, context);
+      const result = replay || await finish(await router.process(messages, context));
 
-      return NextResponse.json({
-        reply: result.reply,
-        context: result.context,
-        thinking: result.thinking,
-      });
+      return NextResponse.json(result);
     }
   } catch (err) {
     console.error("Chat API error", err);

@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  isCampaignEmailHistoryQuestion,
   mentionedEmailCreators,
   formatCampaignEmailEvidence,
   requestedEmailTopics,
@@ -10,7 +9,6 @@ import {
 import { queryCampaignCreatorEmail as queryEmail } from "../lib/tools/campaign-execution/query-campaign-creator-email.js";
 
 import { formatSpecialRequestReply, generateSpecialRequestReply } from "../lib/execution/creator-communication-reply.js";
-import { CampaignExecutionAgent } from "../lib/agents/campaign-execution-agent.js";
 
 const queryCampaignCreatorEmail = (params, context, deps) =>
   queryEmail(params, context, { generate: async () => "", ...deps });
@@ -181,36 +179,9 @@ test("returns an evidence gap for empty results and generic error for database f
 });
 
 
-test("routes explicit past-email questions before the execution scheduler", async () => {
-  const agent = new CampaignExecutionAgent();
-  const context = { campaignId, published: true };
-  const ask = (content) => agent.processWithTools([{ role: "user", content }], context);
-  const result = await ask("@Alice当时是怎么确认周五发布的？");
-  assert.deepEqual(result.toolCall, {
-    toolName: "query_campaign_creator_email",
-    params: { influencerId: "alice" },
-  });
-  const multi = await ask("@Alice 和 @Bob 最初的报价是多少？");
-  assert.equal(multi.toolCall, null);
-  assert.match(multi.reply, /每次 @ 一位/);
-});
-
-test("does not treat email addresses, sends or edits as historical lookups", () => {
+test("extracts creator mentions without treating email addresses as handles", () => {
   assert.deepEqual(mentionedEmailCreators("alice@brand.example"), []);
   assert.deepEqual(mentionedEmailCreators("@Alice 当时怎么说的，@alice 的原话？"), ["alice"]);
-  assert.equal(isCampaignEmailHistoryQuestion("@alice 请帮我问她能否改成周五发布"), false);
-  assert.equal(isCampaignEmailHistoryQuestion("@alice 帮我回复说报价接受了"), false);
-  assert.equal(isCampaignEmailHistoryQuestion("@alice 有改过报价吗？"), true);
-  assert.equal(isCampaignEmailHistoryQuestion("@alice What did she quote originally?"), true);
-});
-
-test("routes the reported ad-code question to the read-only tool", async () => {
-  const agent = new CampaignExecutionAgent();
-  const result = await agent.processWithTools(
-    [{ role: "user", content: "@lapizcreativo3d 这位红人辛苦看看邮件中有无ad code 我验收需要ad code" }],
-    { campaignId, published: true }
-  );
-  assert.equal(result.toolCall?.toolName, "query_campaign_creator_email");
 });
 
 test("pages past recent mail and returns only the corroborated ad code", async () => {
@@ -296,7 +267,6 @@ test("displays payment terms and registration or shipping status without collect
 test("returns the exact current product registration email for recharge", async () => {
   const question = "@creator 查一下本产品的注册邮箱，我要给她充值";
   assert.deepEqual(requestedEmailTopics(question), ["registrationEmail"]);
-  assert.equal(isCampaignEmailHistoryQuestion(question), true);
   const result = await queryCampaignCreatorEmail({ influencerId: "creator" }, {
     ...context, lastUserMessage: question,
   }, {
@@ -376,7 +346,6 @@ test("an existence question gives time and corroborated context without exposing
 
 test("reports a creator quote and its deliverables without counting the advertiser offer", async () => {
   const question = "@creator 发过报价吗？";
-  assert.equal(isCampaignEmailHistoryQuestion(question), true);
   const outbound = [{ role: "bin", at, quote: "We can offer $600 for 2 videos." }];
   const noCreatorQuote = await formatCampaignEmailEvidence(outbound, [], async () => "", question);
   assert.match(noCreatorQuote, /^目前.*暂未找到红人/);

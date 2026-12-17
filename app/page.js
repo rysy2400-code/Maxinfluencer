@@ -47,8 +47,6 @@ import {
 import { formatDeliverablesSummary } from "../lib/execution/deliverables-resolution.js";
 import { InboundAttachmentCard } from "./inbound-attachment-card";
 import "./bin-chat-input.css";
-import { isCampaignEmailHistoryQuestion } from "../lib/chat/campaign-email-intent.js";
-import { requestReadOnlyCampaignEmail } from "../lib/chat/read-only-email-request.js";
 import { SafeMarkdown } from "./components/SafeMarkdown";
 import AccountBillingPanel from "./components/AccountBillingPanel";
 import AdminAccountPanel from "./components/AdminAccountPanel";
@@ -6881,15 +6879,7 @@ export default function HomePage() {
     let chatContext = context;
     let baseMessages = messages;
 
-    const readOnlyEmail = Boolean(
-      sessionIdForChat &&
-      executionCampaignSessionRef.current === sessionIdForChat &&
-      resolvedCampaignIdRef.current &&
-      !attachmentList?.length &&
-      isCampaignEmailHistoryQuestion(displayContent)
-    );
-    const useBoundMessages = readOnlyEmail && messagesBoundSessionIdRef.current === sessionIdForChat;
-    if (sessionIdForChat && !useBoundMessages) {
+    if (sessionIdForChat) {
       try {
         const bundle = await fetchSessionBundleFromServer(sessionIdForChat);
         baseMessages = bundle.messages;
@@ -7063,10 +7053,7 @@ export default function HomePage() {
         }, 1000);
       };
 
-      const emailResult = readOnlyEmail
-        ? await requestReadOnlyCampaignEmail(sessionIdForChat, userMessage)
-        : null;
-      const res = emailResult ? null : await fetch("/api/chat", {
+      const res = await fetch("/api/chat", {
         method: "POST",
         credentials: "include",
         headers: {
@@ -7076,6 +7063,7 @@ export default function HomePage() {
           messages: nextMessages,
           context: chatContext,
           sessionId: sessionIdForChat,
+          turnId: globalThis.crypto?.randomUUID?.(),
           stream: true // 启用流式传输
         })
       });
@@ -7192,7 +7180,10 @@ export default function HomePage() {
                   receivedComplete = true;
                   const finalMessages = applyChatDraft((prev) => {
                     const updated = [...prev];
-                    if (updated[assistantMessageIndex]) {
+                    if (data.data.userMessage && data.data.assistantMessage) {
+                      updated[assistantMessageIndex - 1] = data.data.userMessage;
+                      updated[assistantMessageIndex] = data.data.assistantMessage;
+                    } else if (updated[assistantMessageIndex]) {
                       const currentThinking = updated[assistantMessageIndex].thinking || {};
                       const finalThinking = data.data.thinking || {};
                       updated[assistantMessageIndex] = {
@@ -7256,7 +7247,9 @@ export default function HomePage() {
                     refreshSessionCampaignFromDb(sessionIdForChat).catch(() => {});
                   }
 
-                  if (finalMessages) {
+                  if (finalMessages && data.data.assistantMessage) {
+                    chatDraftsBySessionRef.current.delete(sessionIdForChat);
+                  } else if (finalMessages) {
                     scheduleChatRoundPersist(
                       finalMessages,
                       ctxAfter || chatContext
@@ -7273,14 +7266,14 @@ export default function HomePage() {
         }
         if (!receivedComplete) throw new Error(streamError || "对话连接中断，未收到完整回复。");
       } else {
-        const data = emailResult || await res.json();
+        const data = await res.json();
 
         if (data && data.reply) {
           const finalMessages = applyChatDraft((prev) => {
             const updated = [...prev];
-            if (emailResult?.userMessage && emailResult?.assistantMessage) {
-              updated[assistantMessageIndex - 1] = emailResult.userMessage;
-              updated[assistantMessageIndex] = emailResult.assistantMessage;
+            if (data.userMessage && data.assistantMessage) {
+              updated[assistantMessageIndex - 1] = data.userMessage;
+              updated[assistantMessageIndex] = data.assistantMessage;
             } else if (updated[assistantMessageIndex]) {
               updated[assistantMessageIndex] = {
                 ...updated[assistantMessageIndex],
@@ -7326,7 +7319,7 @@ export default function HomePage() {
             loadCampaignSessions({ silent: true }).catch(() => {});
           }
 
-          if (finalMessages && emailResult?.userMessage && emailResult?.assistantMessage) {
+          if (finalMessages && data.userMessage && data.assistantMessage) {
             // This pair is already in the authenticated session. Do not replace
             // the server history with a delayed browser snapshot.
             if (chatDraftsBySessionRef.current.get(sessionIdForChat) === finalMessages) {
