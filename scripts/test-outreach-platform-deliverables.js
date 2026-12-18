@@ -62,9 +62,10 @@ const executionSnapshot = {
   },
 };
 
-const avgViews = 5300;
+const avgViews = 8000;
+const medianViews = 5300;
 const influencerPricing = campaign.campaignInfo.influencerPricing;
-const quotedFlatFeeUsd = computeQuotedFlatFeeUsd(avgViews, influencerPricing);
+const quotedFlatFeeUsd = computeQuotedFlatFeeUsd(medianViews, influencerPricing);
 
 const outreachPricing = {
   pricingMode: influencerPricing.mode,
@@ -72,7 +73,7 @@ const outreachPricing = {
   maxFlatFeeUsd: influencerPricing.maxFlatFeeUsd,
   quotedFlatFeeUsd,
   commissionPercent: 0,
-  avgViewsUsed: avgViews,
+  medianViewsUsed: medianViews,
 };
 
 function analyzeBody(body) {

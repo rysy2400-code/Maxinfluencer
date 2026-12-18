@@ -2830,7 +2830,7 @@ function ExecutionProgressRow({
   const latestQuote = quoteNegotiation[quoteNegotiation.length - 1];
   const waitingForInfluencerReply =
     latestQuote?.role === "advertiser" && latestQuote?.type === "counter";
-  const canApproveReject = item.stage === "quote_submitted";
+  const canApproveReject = item.stage === "quote_submitted" && !item.budgetReview?.overBudget;
   const canReopenRejected = item.stage === "quote_rejected";
 
   const renderQuoteOptionsTable = () => {
@@ -3129,6 +3129,13 @@ function ExecutionProgressRow({
           <ExecutionProgressPlatformBadge platform={platform} />
           <ExecutionProgressSourceLabel source={item.source} />
         </div>
+        {item.budgetReview?.overBudget && (
+          <span style={{ fontSize: 12, color: "#B45309" }}>
+            超预算{item.budgetReview.ceiling != null ? ` · 上限 $${item.budgetReview.ceiling}` : ""}
+            {{ counter: " · 等待红人回复", closed: " · 本次合作结束", estimate: " · 尚未联系" }[item.budgetReview.status]}
+          </span>
+        )}
+        {item.budgetReview?.status === "unverified" && <span>无法核验中位播放量 eCPM</span>}
         {item.stage === "quote_rejected" && (
           <span
             style={{
@@ -4420,7 +4427,7 @@ export default function HomePage() {
             setActivePendingSampleSubTab("ready");
           } else if (execColumn === "pendingPrice") {
             const row = (d1.columns.pendingPrice || []).find((r) => r?.id === handle);
-            const subtab = row?.stage === "quote_rejected" ? "rejected" : "pending";
+            const subtab = row?.stage === "quote_rejected" ? "rejected" : row?.budgetReview?.overBudget ? "overBudget" : "pending";
             executionLocateSubtabRef.current = { stage: "pendingPrice", subtab };
             setActivePendingPriceSubTab(subtab);
           } else if (execColumn === "pendingDraft") {
@@ -4542,7 +4549,7 @@ export default function HomePage() {
             setActivePendingSampleSubTab("ready");
           } else if (key === "pendingPrice") {
             const row = (cols.pendingPrice || []).find((r) => r?.id === handle);
-            const subtab = row?.stage === "quote_rejected" ? "rejected" : "pending";
+            const subtab = row?.stage === "quote_rejected" ? "rejected" : row?.budgetReview?.overBudget ? "overBudget" : "pending";
             executionLocateSubtabRef.current = { stage: "pendingPrice", subtab };
             setActivePendingPriceSubTab(subtab);
           } else if (key === "pendingDraft" || key === "pendingDraftScript" || key === "pendingDraftVideo") {
@@ -10254,10 +10261,10 @@ export default function HomePage() {
                     currentStage.key === "analyzed"
                       ? partitionAnalyzedCandidates(currentItems)
                       : { recommendedItems: [], notRecommendedItems: [] };
-                  const { pendingReviewItems, rejectedItems } =
+                  const { pendingReviewItems, overBudgetItems, rejectedItems } =
                     currentStage.key === "pendingPrice"
                       ? partitionPendingPriceItems(currentItems)
-                      : { pendingReviewItems: [], rejectedItems: [] };
+                      : { pendingReviewItems: [], overBudgetItems: [], rejectedItems: [] };
                   const pendingShippingAddressItems =
                     currentStage.key === "pendingSample"
                       ? cols.pendingShippingAddress || []
@@ -10281,7 +10288,7 @@ export default function HomePage() {
                     currentStage.key === "pendingPrice"
                       ? activePendingPriceSubTab === "pending"
                         ? pendingReviewItems
-                        : rejectedItems
+                        : activePendingPriceSubTab === "overBudget" ? overBudgetItems : rejectedItems
                       : currentStage.key === "pendingSample"
                         ? activePendingSampleSubTab === "confirmInfo"
                           ? pendingShippingAddressItems
@@ -10302,6 +10309,7 @@ export default function HomePage() {
                     executionStatus?.totalByStage?.pendingPriceRejected ?? rejectedItems.length;
                   const pendingPriceSubTabs = [
                     { key: "pending", label: "待审核", count: pendingPricePendingTotal },
+                    { key: "overBudget", label: "超预算", count: executionStatus?.totalByStage?.pendingPriceOverBudget ?? overBudgetItems.length },
                     ...(pendingPriceRejectedTotal > 0
                       ? [{ key: "rejected", label: "已拒绝", count: pendingPriceRejectedTotal }]
                       : []),
@@ -10897,8 +10905,8 @@ export default function HomePage() {
                                   </>
                                 ) : currentStage.key === "pendingPrice" ? (
                                   <>
-                                    {activePendingPriceSubTab === "pending" ? (
-                                      pendingReviewItems.length === 0 ? (
+                                    {activePendingPriceSubTab !== "rejected" ? (
+                                      activeExecutionItems.length === 0 ? (
                                         <div style={{ fontSize: 12, color: "#9CA3AF", paddingLeft: 2 }}>
                                           暂无
                                         </div>
@@ -11124,6 +11132,10 @@ export default function HomePage() {
                               <div style={{ marginBottom: 4 }}>
                                 <span style={{ fontWeight: 600 }}>单位红人报价策略：</span>
                                 {campaignSummary?.pricingStrategy ?? "未设置"}
+                              </div>
+                              <div style={{ marginBottom: 4 }}>
+                                <span style={{ fontWeight: 600 }}>单位红人可接受最高报价：</span>
+                                {campaignSummary?.quoteLimit ?? "无限制"}
                               </div>
                               <div style={{ marginBottom: 4 }}>
                                 <span style={{ fontWeight: 600 }}>交付结果：</span>

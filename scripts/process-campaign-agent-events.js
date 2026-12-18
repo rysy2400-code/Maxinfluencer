@@ -436,6 +436,9 @@ async function applyExecutionUpdateSuggested(eventRow, payload) {
   let nextQuoteOrigin = cur.quote_origin || null;
   let negotiation = parseQuoteNegotiationColumn(cur.quote_negotiation);
   let mergedLastEvent = parseJsonOrObject(cur.last_event) || {};
+  if (payload.budgetReview && resolved.allowFlatFeeUpdate && effectiveStage === "quote_submitted") {
+    mergedLastEvent.budgetReview = payload.budgetReview;
+  }
   const hasIncomingQuoteOptions = incomingQuoteOptions.length > 0;
 
   if (hasIncomingQuoteOptions && resolved.allowFlatFeeUpdate) {

@@ -1,3 +1,4 @@
+import { applyQuoteBudget } from "../lib/execution/quote-budget-reply.js";
 import { setTimeout as delay } from "node:timers/promises";
 /**
  * Worker：消费 tiktok_influencer_email_events 事件表，调用 LLM 做决策。
@@ -38,6 +39,7 @@ import {
 } from "../lib/db/influencer-dao.js";
 import {
   BUSINESS_PROFILE_TEMPLATE,
+  getBusinessProfileCoverage,
   isBusinessMailboxProfileReady,
   isExplicitDoNotContact,
   updateBusinessProfileFromReply,
@@ -456,7 +458,7 @@ async function fetchActiveExecutionsForInfluencer(influencerId) {
            e.tiktok_username,
            e.influencer_id AS platform_influencer_id,
            e.stage,
-           e.quote_origin,
+           e.quote_origin, e.commission_percent,
            e.shipping_info,
            e.influencer_snapshot,
            e.last_event,
@@ -475,6 +477,8 @@ async function fetchActiveExecutionsForInfluencer(influencerId) {
     platformInfluencerId: r.platform_influencer_id || null,
     tiktokUsername: r.tiktok_username || null,
     stage: r.stage,
+    quoteLimit: parseJsonOrObject(r.campaign_info)?.quoteLimit ?? null,
+    commissionPercent: r.commission_percent,
     quoteOrigin: r.quote_origin || null,
     shippingInfo: parseJsonOrObject(r.shipping_info),
     influencerSnapshot: parseJsonOrObject(r.influencer_snapshot),
@@ -1088,7 +1092,7 @@ async function applyDecision(decision, event, executions) {
     }
 
     // 简单兜底解析：从邮件正文中提取报价（如 "200 dollars"）和 TikTok 视频链接
-    if (flatFee == null && event.body_text) {
+    if (flatFee == null && !exec.quoteLimit && event.body_text) {
       const m = event.body_text.match(
         /(\d+(?:\.\d+)?)\s*(USD|usd|dollars?|美金|刀)\b/
       );
@@ -1172,7 +1176,8 @@ async function applyDecision(decision, event, executions) {
             (option) => !option?.campaignId || option.campaignId === campaignId
           )
         : [],
-      replaceQuoteOptions: decision?.replaceQuoteOptions === true,
+      budgetReview: upd.budgetReview,
+      replaceQuoteOptions: upd.replaceBudgetOptions || decision?.replaceQuoteOptions === true,
       createdAt: new Date().toISOString(),
     };
 
@@ -1644,7 +1649,7 @@ async function processEvent(event) {
       createdAt: event.created_at,
       attachments: [],
     },
-    activeExecutions: executions,
+    activeExecutions: executions.map(({ quoteLimit, ...ex }) => ({ ...ex, hasQuoteLimit: Boolean(quoteLimit) })),
     reusableShippingInfo,
     confirmedResidenceCountry: influencerRow?.residenceCountry || null,
     hasSavedShippingInfo: isCompleteShippingInfo(influencerRow?.shippingInfo),
@@ -1758,6 +1763,7 @@ ${influencerAgentBasePrompt}
       {
         "campaignId": "CAMP-xxx",
         "newStage": "quote_submitted",
+        "budgetResponse": "accept | decline | counter | null",
         "note": "简要中文说明你为什么这么做",
         "flatFeeUSD": 200,
         "commissionPercent": 10,
@@ -1979,6 +1985,8 @@ ${influencerAgentBasePrompt}
   - note：无法归入上述字段的交付约定（如「同一条视频多平台分发」「发布前需脚本审核」），用简明中文写。
   - **禁止**把 Campaign 配置里的默认交付结果原样抄回来充数；只有红人来信带来新信息时才填写。
   - 交付范围与 Campaign 配置不一致时，以红人明确确认的口径写入，并在 note 中说明与 Campaign 默认值的差异。
+- hasQuoteLimit=true 表示有内部限制，禁止透露 eCPM、计算方法或总预算。首次明确报价正常提取，禁止主动砍价。quoteOrigin=commerce_profile_estimate 且 stage=quote_submitted 时尚未联系红人，禁止询问合作意愿。
+- 以下预算回复规则优先于常规报价确认规则。lastEvent.budgetReview.status=counter 表示 Bin 已发出最高固定费 ceiling。仅对本轮明确回应的对应 campaign 返回 updates，newStage=quote_submitted。同阶段更新仍必须填写 updates，红人未重复金额也要识别。明确接受原范围（即使只说 yes）填 budgetResponse="accept"，无金额时 flatFeeUSD=null；拒绝或坚持原价填 "decline"；报新价填 "counter" 并填实际 flatFeeUSD。不得把历史引文当作新报价。变更交付或仅询问细节不得推断接受或拒绝。status=closed 表示预算不符已结束，仅处理商务资料，不再询问合作意愿。
 - 当你将 newStage 设为 quote_submitted（红人接受邀约价或给出 counter 报价）时：
   - **必须**同时返回 outboundEmails，礼貌回复红人；
   - 正文必须说明：你已将其报价/意向**同步给品牌方**，**正在等待品牌确认**，确认后会再联系；请红人暂时**不要**开始制作素材；
@@ -2081,7 +2089,18 @@ ${CONTENT_BRIEF_PRE_APPROVAL_PROMPT_RULES}
     return;
   }
 
+  // Ignore model-supplied internal flags. Budget arithmetic and routing belong to the worker.
+  for (const key of ["updates", "quoteOptions", "agentEvents", "outboundEmails"]) {
+    decision[key] = Array.isArray(decision[key]) ? decision[key].filter(row => row && typeof row === "object") : [];
+  }
+  for (const update of decision.updates) {
+    delete update.budgetReview;
+    delete update.replaceBudgetOptions;
+  }
   if (DRY_RUN) {
+    applyQuoteBudget(decision, payload.activeExecutions.map((ex, i) => ({
+      ...ex, quoteLimit: executions[i]?.quoteLimit,
+    })), getBusinessProfileCoverage(seededBusinessProfileMarkdown, influencerRow?.residenceCountry));
     await reportDryRunDecision({ event, payload, decision, raw });
     return;
   }
@@ -2118,6 +2137,11 @@ ${CONTENT_BRIEF_PRE_APPROVAL_PROMPT_RULES}
       markdown: seedKnownPlatformProfiles(influencerRow?.businessProfileMarkdown, [influencerRow, ...platformIdentities].filter(Boolean)),
       profile: maintenance.profile,
     });
+    const coverage = getBusinessProfileCoverage(
+      maintenance.profile?.saved ? maintenance.profile.profileMarkdown : seededBusinessProfileMarkdown,
+      maintenance.country?.countryIso || influencerRow?.residenceCountry
+    );
+    applyQuoteBudget(decision, executions, coverage, /[\u4e00-\u9fff]/.test(event.body_text || ""));
     await applySystemQuoteResponses(decision, event, executions);
     await applyDecision(decision, event, executions);
     await handleQuoteOptions(decision, event, executions);

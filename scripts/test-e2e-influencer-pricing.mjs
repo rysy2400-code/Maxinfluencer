@@ -30,7 +30,7 @@ dotenv.config({ path: path.join(projectRoot, ".env.local") });
 const TEST_INFLUENCER_ID = "e2e_pricing_test_1";
 const TEST_USERNAME = "e2e_pricing_creator";
 const TEST_EMAIL = "rysy2400@gmail.com";
-const AVG_VIEWS = 100000; // eCPM=3 → $300 flat fee
+const MEDIAN_VIEWS = 100000; // eCPM=3 → $300 flat fee
 
 const ts = Date.now();
 const CAMPAIGN_ECPM = `E2E-PRICING-ECPM-${ts}`;
@@ -70,7 +70,7 @@ async function ensureInfluencer() {
     avatarUrl: null,
     profileUrl: `https://www.tiktok.com/@${TEST_USERNAME}`,
     followerCount: 50000,
-    avgViews: AVG_VIEWS,
+    avgViews: 180000, medianViews: MEDIAN_VIEWS,
     influencerEmail: TEST_EMAIL,
     source: "e2e_test",
     sourceRef: null,
@@ -108,7 +108,7 @@ async function ensureExecutionRow(campaignId) {
     influencerId: TEST_INFLUENCER_ID,
     username: TEST_USERNAME,
     displayName: "E2E Pricing Test",
-    views: { avg: AVG_VIEWS, display: "100K" },
+    views: { avg: 180000, median: MEDIAN_VIEWS, display: "180K" },
     influencerEmail: TEST_EMAIL,
   };
 
@@ -194,7 +194,7 @@ async function runScenario({
   const snapshot = await ensureExecutionRow(campaignId);
   await cleanupConversation(campaignId);
 
-  const expectedQuote = computeQuotedFlatFeeUsd(AVG_VIEWS, campaignInfo.influencerPricing);
+  const expectedQuote = computeQuotedFlatFeeUsd(MEDIAN_VIEWS, campaignInfo.influencerPricing);
   console.log(`  预期首封 flat fee: ${expectedQuote ?? "null"}`);
   assert(expectedQuote === expectFlatFee, `报价计算 = ${expectFlatFee ?? "null"}`);
 
@@ -280,7 +280,7 @@ async function cleanupCampaigns() {
 async function main() {
   console.log("端到端验证：单位红人报价策略 → 首封邮件 + flat_fee\n");
   console.log(`测试红人: ${TEST_INFLUENCER_ID} → ${TEST_EMAIL}`);
-  console.log(`平均播放量: ${AVG_VIEWS.toLocaleString()}\n`);
+  console.log(`播放量中位数: ${MEDIAN_VIEWS.toLocaleString()}\n`);
 
   await ensureInfluencer();
   const inf = await getInfluencerById(TEST_INFLUENCER_ID);

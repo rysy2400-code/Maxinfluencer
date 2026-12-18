@@ -21,7 +21,7 @@ const projectRoot = path.resolve(__dirname, "..");
 dotenv.config({ path: path.join(projectRoot, ".env") });
 dotenv.config({ path: path.join(projectRoot, ".env.local") });
 
-const AVG_VIEWS = 100000;
+const MEDIAN_VIEWS = 100000;
 
 function followerCountFromSnapshot(s) {
   const f = s?.followers;
@@ -69,7 +69,7 @@ const executionSnapshot = {
   displayName: "E2E Pricing Test",
   platform: "tiktok",
   profileUrl: "https://www.tiktok.com/@e2e_pricing_creator",
-  views: { avg: AVG_VIEWS, display: "100K" },
+  views: { avg: 180000, median: MEDIAN_VIEWS, display: "180K" },
   followers: { count: 50000 },
   analysisSummary:
     "Tech and lifestyle creator with consistent 100K average views; strong fit for app demos.",
@@ -133,14 +133,14 @@ async function main() {
     const pricing = normalizeInfluencerPricing(
       campaign.campaignInfo.influencerPricing
     );
-    const quotedFlatFeeUsd = computeQuotedFlatFeeUsd(AVG_VIEWS, pricing);
+    const quotedFlatFeeUsd = computeQuotedFlatFeeUsd(MEDIAN_VIEWS, pricing);
     const outreachPricing = {
       pricingMode: pricing.mode,
       ecpmUsd: pricing.ecpmUsd,
       maxFlatFeeUsd: pricing.maxFlatFeeUsd,
       quotedFlatFeeUsd,
       commissionPercent: sc.commission,
-      avgViewsUsed: AVG_VIEWS,
+      medianViewsUsed: MEDIAN_VIEWS,
       rule:
         pricing.mode === PRICING_MODE_ASK_CREATOR_QUOTE
           ? "ask_creator_quote: no flat fee in outreach, request creator's rate"
@@ -148,7 +148,7 @@ async function main() {
             ? sc.commission === 0
               ? "commission_only: pure product exchange (0% commission, no flat fee)"
               : "commission_only: no flat fee in outreach"
-            : `ecpm_with_cap: flat_fee = min(round10(avg_views/1000*${pricing.ecpmUsd}), ${pricing.maxFlatFeeUsd})`,
+            : `ecpm_with_cap: flat_fee = min(round10(median_views/1000*${pricing.ecpmUsd}), ${pricing.maxFlatFeeUsd})`,
     };
 
     const body = await generateOutreachBodyWithLLM({
