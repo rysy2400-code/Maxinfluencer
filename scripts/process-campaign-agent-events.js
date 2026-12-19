@@ -1,3 +1,4 @@
+import { reviewIncomingQuote } from "../lib/execution/quote-budget-reply.js";
 import { setTimeout as delay } from "node:timers/promises";
 /**
  * Worker：消费 tiktok_advertiser_agent_event，作为 CampaignExecutionAgent 统一更新 campaign / execution 表。
@@ -327,7 +328,7 @@ async function applyExecutionUpdateSuggested(eventRow, payload) {
 
   const execRows = await queryTikTok(
     `
-    SELECT id, stage, flat_fee, currency, commission_percent, quote_negotiation, quote_origin, last_event, shipping_info
+    SELECT id, stage, flat_fee, currency, commission_percent, quote_negotiation, quote_origin, last_event, shipping_info, influencer_snapshot
     FROM tiktok_campaign_execution
     WHERE campaign_id = ? AND ${SQL_EXECUTION_CREATOR_MATCH}
     LIMIT 2
@@ -352,7 +353,21 @@ async function applyExecutionUpdateSuggested(eventRow, payload) {
   if (String(currentLastEvent.campaignAgentDecision?.sourceEventId) === String(eventRow.id)) {
     return;
   }
-  const incomingQuoteOptions = normalizeQuoteOptions(payload.quoteOptions, {
+  const campaignTermsContext = await fetchCampaignTermsContext(campaignId);
+  const limit = campaignTermsContext?.campaignInfo?.quoteLimit;
+  const prior = currentLastEvent.budgetReview;
+  const creatorPrice = limit && !currentLastEvent.quoteApprovedAt &&
+    payload.quoteRole !== "advertiser" && !payload.fromAdvertiser &&
+    ["pending_quote", "quote_submitted"].includes(currentStage);
+  const freshFee = flatFee;
+  const replacePrice = creatorPrice && freshFee != null &&
+    (payload.budgetReview?.status === "accepted" || !payload.quoteOptions?.length);
+  const incomingQuoteOptions = normalizeQuoteOptions(replacePrice ? [{
+    ...payload.quoteOptions?.find(o => Number(o.amountUsd ?? o.flatFeeUSD) === freshFee),
+    amountUsd: freshFee, currency: payload.currency || "USD",
+    commissionPercent: commissionPercent ?? cur.commission_percent,
+    deliverables: payload.deliverables ?? prior?.deliverables ?? payload.quoteOptions?.[0]?.deliverables,
+  }] : payload.quoteOptions, {
     sourceEventId: emailEvent.id || payload.sourceEventId || null,
     sourceMessageId:
       emailEvent.messageId || payload.sourceMessageId || null,
@@ -367,12 +382,20 @@ async function applyExecutionUpdateSuggested(eventRow, payload) {
   const mergedQuoteOptions = incomingQuoteOptions.length
     ? mergeQuoteOptions(existingQuoteOptions, incomingQuoteOptions, {
         replace:
-          payload.replaceQuoteOptions === true ||
+          replacePrice || payload.replaceQuoteOptions === true ||
           !hasExplicitQuoteOptionsState,
       })
     : existingQuoteOptions;
   let selectedQuoteOptionId =
     currentLastEvent.selectedQuoteOptionId || null;
+  if (creatorPrice && incomingQuoteOptions.length) {
+    const matches = incomingQuoteOptions.filter(o => o.amountUsd === freshFee);
+    const chosen = matches.length === 1 ? matches[0]
+      : incomingQuoteOptions.length === 1 ? incomingQuoteOptions[0] : null;
+    // mergeQuoteOptions can reuse an earlier identical option under its original ID.
+    selectedQuoteOptionId = chosen ? mergedQuoteOptions.find(o =>
+      o === chosen || quoteOptionSignature(o) === quoteOptionSignature(chosen))?.optionId : null;
+  }
   const selectedQuoteOption = mergedQuoteOptions.find(
     (option) => option.optionId === selectedQuoteOptionId
   );
@@ -397,7 +420,6 @@ async function applyExecutionUpdateSuggested(eventRow, payload) {
       commissionPercent;
   }
 
-  const campaignTermsContext = await fetchCampaignTermsContext(campaignId);
   const agreedTerms = buildAgreedTermsAfterUpdate({
     campaign: campaignTermsContext,
     currentRow: cur,
@@ -436,8 +458,12 @@ async function applyExecutionUpdateSuggested(eventRow, payload) {
   let nextQuoteOrigin = cur.quote_origin || null;
   let negotiation = parseQuoteNegotiationColumn(cur.quote_negotiation);
   let mergedLastEvent = parseJsonOrObject(cur.last_event) || {};
-  if (payload.budgetReview && resolved.allowFlatFeeUpdate && effectiveStage === "quote_submitted") {
-    mergedLastEvent.budgetReview = payload.budgetReview;
+  if (resolved.allowFlatFeeUpdate && effectiveStage === "quote_submitted") {
+    const review = creatorPrice && (freshFee != null || incomingQuoteOptions.length)
+      ? reviewIncomingQuote({ limit, snapshot: parseJsonOrObject(cur.influencer_snapshot),
+          prior, reported: payload.budgetReview, fee: flatFee, options: incomingQuoteOptions })
+      : payload.budgetReview;
+    if (review) mergedLastEvent.budgetReview = review;
   }
   const hasIncomingQuoteOptions = incomingQuoteOptions.length > 0;
 

@@ -100,3 +100,31 @@ test("a cheaper unrelated package does not defeat the limit", () => {
   assert.match(decision.outboundEmails[0].body, /\$400/);
   assert.equal(decision.quoteOptions.length, 2);
 });
+
+import { reviewIncomingQuote } from "../lib/execution/quote-budget-reply.js";
+test("normalized option-only rates are checked even with source currency", () => {
+  const d = { quoteOptions: [{campaignId:"A", currency:"KRW", amountUsd:500}] };
+  applyQuoteBudget(d, [ex], {});
+  assert.equal(d.updates[0].budgetReview.overBudget, true);
+  assert.equal(d.quoteOptions[0].currency, "KRW");
+  assert.equal(d.outboundEmails.length, 1);
+});
+test("explicit acceptance supersedes stale prices, unrelated replies do nothing", () => {
+  const d = {updates:[{campaignId:"A",budgetResponse:"accept",flatFeeUSD:500}],
+    quoteOptions:[{amountUsd:500},{amountUsd:600}]};
+  applyQuoteBudget(d,[waiting],{});
+  assert.deepEqual(d.quoteOptions.map(o=>o.amountUsd),[400]);
+  assert.equal(reply(null,waiting).updates[0].budgetReview, undefined);
+  assert.equal(reply(500,{...waiting,lastEvent:{budgetReview:{status:"previous"}}}).outboundEmails[0].body,"submitted");
+});
+test("final writer checks fresh pricing without inventing an outbound counter", () => {
+  const check = args => reviewIncomingQuote({limit,snapshot,...args});
+  assert.equal(check({fee:500}).status,"over");
+  assert.equal(check({options:[{amountUsd:500},{amountUsd:600}]}).overBudget,true);
+  assert.equal(check({fee:500, options:[{amountUsd:50}]}).overBudget,true);
+  const prior = waiting.lastEvent.budgetReview;
+  assert.equal(check({prior,fee:400}).overBudget,false);
+  assert.equal(check({prior,fee:400}).status,"accepted");
+  assert.equal(check({prior,fee:450}).status,"counter");
+  assert.equal(check({prior,fee:400,reported:{status:"closed",overBudget:true}}).overBudget,true);
+});
