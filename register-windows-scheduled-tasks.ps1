@@ -61,6 +61,10 @@ function Register-MaxinNodeRepeatMinutes {
   }
   $start = (Get-Date).AddMinutes(1).AddSeconds($OffsetSeconds)
   $trigger = New-ScheduledTaskTrigger -Once -At $start -RepetitionInterval (New-TimeSpan -Minutes $Minutes) -RepetitionDuration ([TimeSpan]::FromDays(3650))
+  if ($Name -eq "RunReportHeartbeat") {
+    # Daily reports start at 10:00 local time. Keep the periodic retry trigger.
+    $trigger = @($trigger, (New-ScheduledTaskTrigger -Daily -At "10:00"))
+  }
   $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew
   if ($ExtraArgs -in @("--watch", "--watch-shared")) { $settings.ExecutionTimeLimit = "PT0S" }
   Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Principal $taskPrincipal -Force | Out-Null
