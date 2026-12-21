@@ -224,9 +224,11 @@ export async function PATCH(req, { params }) {
               }
             })();
         const latestQuote = negotiation[negotiation.length - 1];
-        if (latestQuote?.role === "advertiser" && latestQuote?.type === "counter") {
+        const isRepeat = latestQuote?.role === "advertiser" && latestQuote?.type === "counter";
+        if ((isRepeat || payload.expectedQuoteCount != null) &&
+            payload.expectedQuoteCount !== negotiation.length) {
           return NextResponse.json(
-            { success: false, error: "已提交还价，请等待红人回应后再操作" },
+            { success: false, error: "报价记录已更新，请刷新后重新确认还价" },
             { status: 409 }
           );
         }
@@ -245,6 +247,7 @@ export async function PATCH(req, { params }) {
           currency: payload.currency || undefined,
           reason: reason || null,
           type: "counter",
+          expectedQuoteCount: negotiation.length,
           source: "advertiser_portal",
           updateFlatFee: false,
         };
@@ -540,6 +543,13 @@ export async function PATCH(req, { params }) {
       lastEvent,
       quoteAppend,
     });
+
+    if (action === "submitQuote" && !updateResult?.quoteEntry) {
+      return NextResponse.json(
+        { success: false, error: "报价记录已更新，请刷新后重新确认还价" },
+        { status: 409 }
+      );
+    }
 
     // 与跟进队列写入并行取权威计数，避免给卡片操作增加额外等待
     const countsPromise = loadCountsForResponse(campaignId);

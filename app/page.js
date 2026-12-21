@@ -2515,6 +2515,15 @@ function ApproveQuoteContentBriefModal({
   );
 }
 
+function counterQuoteTimeAgo(at) {
+  const minutes = Math.floor((Date.now() - Date.parse(at)) / 60000);
+  if (!Number.isFinite(minutes)) return "此前";
+  if (minutes < 1) return "刚刚";
+  if (minutes < 60) return `${minutes} 分钟前`;
+  if (minutes < 1440) return `${Math.floor(minutes / 60)} 小时前`;
+  return `${Math.floor(minutes / 1440)} 天前`;
+}
+
 /** 执行进度 Tab 下单条红人卡片（按阶段展示字段） */
 function ExecutionProgressRow({
   campaignId,
@@ -3341,17 +3350,25 @@ function ExecutionProgressRow({
                 />
                 <button
                   type="button"
-                  disabled={busy || waitingForInfluencerReply}
+                  disabled={busy}
                   onClick={async () => {
                     const amt = parseFloat(counterAmount, 10);
                     if (!Number.isFinite(amt) || amt <= 0) {
                       window.alert("请输入有效正数金额");
                       return;
                     }
+                    const currency = counterCurrency.trim() || "USD";
+                    if (waitingForInfluencerReply) {
+                      const previous = `${latestQuote.currency || item.currency || "USD"} ${latestQuote.amount}`;
+                      if (!window.confirm(
+                        `${counterQuoteTimeAgo(latestQuote.at)}，你向该红人还价 ${previous}，红人暂未回复。\n\n本次还价为 ${currency} ${amt}，确认继续还价吗？`
+                      )) return;
+                    }
                     setCounterSubmitted(false);
                     const result = await patchExecution("submitQuote", username, {
                       amount: amt,
-                      currency: counterCurrency.trim() || "USD",
+                      currency,
+                      expectedQuoteCount: quoteNegotiation.length,
                       reason: counterReason.trim() || undefined,
                     });
                     if (!result?.ok) return;
@@ -3367,10 +3384,10 @@ function ExecutionProgressRow({
                     backgroundColor: "#EEF2FF",
                     color: "#3730A3",
                     fontSize: 12,
-                    cursor: busy || waitingForInfluencerReply ? "not-allowed" : "pointer",
+                    cursor: busy ? "not-allowed" : "pointer",
                   }}
                 >
-                  {busy ? "提交中…" : waitingForInfluencerReply ? "等待红人回应" : "提交还价"}
+                  {busy ? "提交中…" : waitingForInfluencerReply ? "再次还价" : "提交还价"}
                 </button>
               </div>
               {counterSubmitted && (
