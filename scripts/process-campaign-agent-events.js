@@ -20,13 +20,13 @@ import {
   SQL_EXECUTION_CREATOR_MATCH,
   paramsExecutionCreatorMatch,
 } from "../lib/db/campaign-execution-keys.js";
-import { appendBinMessageToSession } from "../lib/db/campaign-session-dao.js";
+import { appendBinMessageToSession, getCampaignSessionById } from "../lib/db/campaign-session-dao.js";
 import { logConversationMessage } from "../lib/db/influencer-conversation-dao.js";
 import {
   buildCampaignUpdateMessageId,
   buildTraceIdFromInboundMessageId,
 } from "../lib/utils/timeline-ids.js";
-import { generateSpecialRequestReply } from "../lib/execution/creator-communication-reply.js";
+import { conversationSamples, generateSpecialRequestReply } from "../lib/execution/creator-communication-reply.js";
 import { resolveInfluencerAgentUpdate } from "../lib/execution/stage-transition.js";
 import {
   normalizeCommissionPercent,
@@ -977,17 +977,16 @@ async function applyCreatorRepliedSpecialRequest(eventRow, payload) {
           : null;
         const sourceEmailEventId =
           payload.sourceEventId != null ? Number(payload.sourceEventId) : null;
-        const [inboundAttachments, emailRows] = sourceEmailEventId && Number.isSafeInteger(sourceEmailEventId)
-          ? await Promise.all([
-              listInboundAttachmentsByEmailEventId(sourceEmailEventId),
-              queryTikTok("SELECT COALESCE(received_at, created_at) AS replied_at FROM tiktok_influencer_email_events WHERE id = ?", [sourceEmailEventId]),
-            ])
-          : [[], []];
+        const [inboundAttachments, session] = await Promise.all([
+          sourceEmailEventId && Number.isSafeInteger(sourceEmailEventId)
+            ? listInboundAttachmentsByEmailEventId(sourceEmailEventId) : [],
+          getCampaignSessionById(sessionId).catch(() => null),
+        ]);
         const attachmentMarkers =
           buildInboundAttachmentMarkers(inboundAttachments);
         const content = await generateSpecialRequestReply({
           creator: handleHint,
-          repliedAt: emailRows[0]?.replied_at || eventRow.created_at,
+          samples: conversationSamples(session?.messages),
           creatorMessage,
           note,
           status: specialRequestStatus,

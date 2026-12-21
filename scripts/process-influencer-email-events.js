@@ -1970,7 +1970,7 @@ ${influencerAgentBasePrompt}
   - 必须结合对应 activeExecutions[].campaignInfo、productInfo 和已有对话，判断 Campaign 实际要求的交付形式；
   - flatFeeUSD 只能填写与该交付形式匹配的价格，不能因为它最低或最先出现就默认选择第一档；
   - note 中必须写明选中的档位、价格以及用于匹配的 Campaign 交付要求；
-  - 如果上下文仍不足以判断具体交付形式，不得填写 flatFeeUSD，也不得创建报价 update。改为在 agentEvents 中返回 type="creator_replied_special_request"、specialRequestStatus="pending_brand"、clarificationType="delivery_requirement"，用 creatorMessage 完整列出红人的报价选项，并在 note 中明确询问广告主补充具体交付要求。
+  - 如果上下文仍不足以判断具体交付形式，不得填写 flatFeeUSD，也不得创建报价 update。改为在 agentEvents 中返回 type="creator_replied_special_request"、specialRequestStatus="pending_brand"、clarificationType="delivery_requirement"，用 creatorMessage 原样摘录红人的全部报价选项，并在 note 中明确询问广告主补充具体交付要求。
 - 无论本轮是否同时返回 special request，只要红人提出、新增或修改了明确报价，都必须返回顶层 quoteOptions：
   - 每个方案包含 campaignId、optionLabel、flatFeeUSD、commissionPercent、currency、deliverables、reason；
   - 同一封邮件中的多个方案全部返回，不要只返回其中一个；
@@ -2033,6 +2033,7 @@ ${CONTENT_BRIEF_PRE_APPROVAL_PROMPT_RULES}
   - "video_review"
   - "published"（仅当 activeExecutions 中该 campaign 已是 published、且需更新 videoLink 时）
 - 如果你认为当前邮件不需要修改任何 Campaign 的 stage，请返回：{"updates": []}，但你仍然可以返回 outboundEmails 或 agentEvents。
+- 对于 creator_replied_special_request，creatorMessage 必须逐字摘录本封邮件中与该请求相关的红人原话，保留原语言、全部报价及条件、相关链接和问题，不要翻译、总结或补写。排除签名、历史引用、联系方式及其他项目内容。中文总结只写入 note。
 - 对于 creator_replied_special_request：当红人明确同意/接受品牌方的特殊请求（如改价、改时间、加条数等）时，specialRequestStatus 必须为 "resolved"；仅当红人拒绝或提出新条件需品牌再决定时，才用 "pending_brand"。
 - 合同条款（Contract terms）规则：
   - 红人就**合同条款**（费用、付款时间/方式、验收、交付、权利归属/copyright/usage 等）提出异议或要求修改时，**你无权自行同意**，specialRequestStatus 用 "pending_brand"，在 note 中把红人的诉求完整转述给广告主。

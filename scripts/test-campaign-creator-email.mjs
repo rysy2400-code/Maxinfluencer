@@ -8,7 +8,7 @@ import {
 } from "../lib/tools/campaign-execution/campaign-email-evidence.js";
 import { queryCampaignCreatorEmail as queryEmail } from "../lib/tools/campaign-execution/query-campaign-creator-email.js";
 
-import { formatSpecialRequestReply, generateSpecialRequestReply } from "../lib/execution/creator-communication-reply.js";
+import { conversationSamples, formatSpecialRequestReply, generateSpecialRequestReply } from "../lib/execution/creator-communication-reply.js";
 
 const queryCampaignCreatorEmail = (params, context, deps) =>
   queryEmail(params, context, { generate: async () => "", ...deps });
@@ -291,7 +291,7 @@ test("formats a creator's special request with one reply and one next step", () 
   assert.equal(formatSpecialRequestReply({
     creator: "@alice", repliedAt: at, creatorMessage: "我可以改到周五发布。",
     note: "重复摘要", status: "pending_brand",
-  }), "红人 @alice 在 2026年12月14日 14:00 回复：我可以改到周五发布。\n\n建议下一步：确认是否接受红人的方案，或告诉我需要继续协商哪一点。");
+  }), "红人 @alice 回复：我可以改到周五发布。\n\n建议下一步：确认是否接受红人的方案，或告诉我需要继续协商哪一点。");
   assert.equal(formatSpecialRequestReply({ creatorMessage: "可以。", status: "resolved" }),
     "红人回复：可以。");
 });
@@ -371,10 +371,51 @@ test("lets BIN summarize the approved special request without inserting the quot
     creator: "[EXEC:@alice]", repliedAt: at, creatorMessage: "我可以周五发布。",
     note: "重复摘要", status: "pending_brand",
   }, async (messages, prompt) => {
-    assert.match(prompt, /需要决策/);
+    assert.match(prompt, /会话语言/);
     assert.match(messages[0].content, /我可以周五发布/);
     assert.doesNotMatch(messages[0].content, /重复摘要|markers|slots/);
-    return "红人说周五可以发。建议确认是否接受。";
+    return "红人说周五可以发。";
   });
-  assert.equal(answer, "红人 [EXEC:@alice] 说周五可以发。建议确认是否接受。");
+  assert.equal(answer, "红人 [EXEC:@alice] 说周五可以发。\n\n建议下一步：确认是否接受红人的方案，或告诉我需要继续协商哪一点。");
+});
+
+test("uses advertiser language samples and preserves only source links", async () => {
+  const samples = conversationSamples([
+    { role: "user", content: "What does she want?" },
+    { role: "assistant", content: "红人回复了" },
+    { role: "user", content: "@alice https://example.org" },
+  ], "Check the details");
+  assert.deepEqual(samples, ["What does she want?", "Check the details"]);
+  const url = "https://youtu.be/DPbqbZMty9k";
+  let calls = 0;
+  const result = await generateSpecialRequestReply({
+    creator: "@es", samples, status: "resolved", creatorMessage: `Annem için de olabilir mi? [${url}](${url})`,
+  }, async (messages) => {
+    calls++;
+    assert.deepEqual(JSON.parse(messages[0].content).question, samples);
+    return `asks about [her mother's channel](${calls === 1 ? url + "extra" : url}).`;
+  });
+  assert.equal(calls, 2);
+  assert.equal(result, `@es asks about [her mother's channel](${url}).`);
+});
+
+test("silently retries once and falls back to the reply with the original delivery action", async () => {
+  let calls = 0;
+  const result = await generateSpecialRequestReply({
+    creator: "@alice", creatorMessage: "Shorts: 90 USD", note: "内部摘要", clarificationType: "delivery_requirement",
+  }, async () => {
+    if (++calls === 1) throw new Error("timeout");
+    return "报价 900 美元。";
+  });
+  assert.equal(calls, 2);
+  assert.equal(result, "红人 @alice 回复：Shorts: 90 USD\n\n建议下一步：确认需要哪一档交付。");
+});
+
+test("rejects verbatim output and adds no action for resolved requests", async () => {
+  let calls = 0;
+  const result = await generateSpecialRequestReply({
+    creator: "@alice", creatorMessage: "Friday works.", status: "resolved", samples: ["什么时候发？"],
+  }, async () => ++calls === 1 ? "Friday works." : "确认周五可以发布。");
+  assert.equal(result, "红人 @alice 确认周五可以发布。");
+  assert.equal(calls, 2);
 });
