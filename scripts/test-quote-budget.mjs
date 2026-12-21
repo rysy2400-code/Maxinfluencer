@@ -23,10 +23,10 @@ const waiting = { ...ex, stage: "quote_submitted", lastEvent: {
   budgetReview: counter.updates[0].budgetReview, quoteOptions: normalizeQuoteOptions(counter.quoteOptions),
 } };
 
-test("independent limits, cents, missing median and no-limit default", () => {
+test("independent limits, downward rounding, missing median and no-limit default", () => {
   assert.equal(mergeQuoteLimit(limit, { disabled: true }), null);
   assert.equal(quoteCeiling({ maxFlatFeeUsd: 200 }, {}), 200);
-  assert.equal(quoteCeiling({ ecpmUsd: 4 }, { median_views: 100009 }), 400.03);
+  assert.equal(quoteCeiling({ ecpmUsd: 4 }, { median_views: 100009 }), 400);
   assert.equal(quoteCeiling(limit, { avgViews: 100000 }), null);
   assert.equal(quoteCeiling(limit, { medianViews: 500000 }), 1000);
   assert.equal(classifyQuote(null, snapshot, 500), null);
@@ -88,7 +88,7 @@ test("proactive offer uses the median and never rounds above the acceptance ceil
   assert.equal(outreachFeeFromSnapshot(snapshot, { influencerPricing }), 300);
   assert.equal(outreachFeeFromSnapshot({ avgViews: 900000 }, { influencerPricing }), null);
   assert.equal(outreachFeeFromSnapshot({ medianViews: 99000 },
-    { influencerPricing, quoteLimit: { ecpmUsd: 3 } }), 297);
+    { influencerPricing, quoteLimit: { ecpmUsd: 3 } }), 290);
 });
 test("a cheaper unrelated package does not defeat the limit", () => {
   const decision = {
@@ -127,4 +127,44 @@ test("final writer checks fresh pricing without inventing an outbound counter", 
   assert.equal(check({prior,fee:400}).status,"accepted");
   assert.equal(check({prior,fee:450}).status,"counter");
   assert.equal(check({prior,fee:400,reported:{status:"closed",overBudget:true}}).overBudget,true);
+});
+
+test("eCPM offers and ceilings floor after applying caps", () => {
+  const influencerPricing = { mode: "ecpm_with_cap", ecpmUsd: 1, maxFlatFeeUsd: 1000 };
+  for (const [medianViews, expected] of [[300, 0], [1300, 0], [4300, 0], [9990, 0],
+    [10000, 10], [19990, 10], [111210, 110], [116000, 110]]) {
+    assert.equal(outreachFeeFromSnapshot({ medianViews }, { influencerPricing }), expected);
+    assert.equal(quoteCeiling({ ecpmUsd: 1 }, { medianViews }), expected);
+  }
+  assert.equal(outreachFeeFromSnapshot(snapshot, { influencerPricing, quoteLimit: { maxFlatFeeUsd: 18.99 } }), 10);
+  assert.equal(outreachFeeFromSnapshot(snapshot, { influencerPricing: { ...influencerPricing, maxFlatFeeUsd: 9 } }), 0);
+  assert.equal(quoteCeiling({ ecpmUsd: 4, maxFlatFeeUsd: 116 }, snapshot), 110);
+  assert.equal(quoteCeiling({ maxFlatFeeUsd: 116 }, snapshot), 116);
+});
+
+test("gifted counter preserves the offered commission through acceptance and approval", () => {
+  for (const commission of [0, 10]) {
+    const execution = { ...ex, influencerSnapshot: { medianViews: 1075 }, campaignInfo: { commission } };
+    const d = reply(80, execution);
+    const body = d.outboundEmails[0].body;
+    assert.match(body, /complimentary product/);
+    assert.doesNotMatch(body, /\$|USD|fixed fee/);
+    assert.equal(body.includes("commission"), commission > 0);
+    const zh = { updates: [{ campaignId: "A", newStage: "quote_submitted", flatFeeUSD: 80 }] };
+    applyQuoteBudget(zh, [execution], {}, true);
+    assert.match(zh.outboundEmails[0].body, /免费赠送产品.*产品置换/);
+    assert.equal(zh.outboundEmails[0].body.includes("10%"), commission > 0);
+    assert.doesNotMatch(zh.outboundEmails[0].body, /USD|\$|固定费/);
+    const budgetReview = d.updates[0].budgetReview;
+    assert.equal(budgetReview.status, "counter");
+    const accepted = reply(null, { ...execution, lastEvent: { budgetReview } }, "accept");
+    assert.equal(accepted.updates[0].flatFeeUSD, 0);
+    assert.equal(accepted.updates[0].commissionPercent, commission);
+    const charge = resolveQuoteApproveCharge({ campaignInfo: { quoteLimit: limit } }, {
+      flat_fee: 80, influencer_snapshot: execution.influencerSnapshot,
+      last_event: { quoteOptions: normalizeQuoteOptions(accepted.quoteOptions), budgetReview: accepted.updates[0].budgetReview },
+    });
+    assert.equal(charge.chargeAmount, 0);
+    assert.equal(charge.commissionPercent, commission);
+  }
 });
