@@ -1495,7 +1495,7 @@ export async function applyBusinessProfileMailStep({ decision, event, influencer
         const base = step === "referral_instructions" && !email.fallbackBody
           ? (zh ? "谢谢你愿意了解！" : "Thanks for your interest!")
           : String(email.fallbackBody || body).trim();
-        const signoff = base.match(/\n+(?:Best(?: regards)?|Warmly|Regards|Cheers|祝好)[,!！ ，]*\n[\s\S]*$/i);
+        const signoff = base.match(/\n+(?:(?:Best(?: regards)?|Warmly|Regards|Cheers|Talk soon|Thanks(?: again)?|All the best|祝好)[,!！ ，]*\r?\n[\s\S]*|Bin(?:\s*\nBinfluencer[^\n]*)?)$/i);
         return [{...email,body:[signoff ? base.slice(0,signoff.index) : base,note,signoff?.[0].trim() || "Bin"].filter(Boolean).join("\n\n")}];
       }
       return [email];
