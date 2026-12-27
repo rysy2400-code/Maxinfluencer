@@ -1492,7 +1492,9 @@ export async function applyBusinessProfileMailStep({ decision, event, influencer
       if (step === "referral_offer" || step === "referral_instructions") {
         const zh = decision.outboundLanguage === "zh" || /[一-龥]/.test(event.body_text || "");
         const note = step === "referral_offer" ? offer(zh) : instructions(zh,alias?.email);
-        const base = String(email.fallbackBody || body).trim();
+        const base = step === "referral_instructions" && !email.fallbackBody
+          ? (zh ? "谢谢你愿意了解！" : "Thanks for your interest!")
+          : String(email.fallbackBody || body).trim();
         const signoff = base.match(/\n+(?:Best(?: regards)?|Warmly|Regards|Cheers|祝好)[,!！ ，]*\n[\s\S]*$/i);
         return [{...email,body:[signoff ? base.slice(0,signoff.index) : base,note,signoff?.[0].trim() || "Bin"].filter(Boolean).join("\n\n")}];
       }
@@ -2066,6 +2068,9 @@ ${CONTENT_BRIEF_PRE_APPROVAL_PROMPT_RULES}
   - **只有**当本轮邮件表明「双方就条款文字已达成一致」时（例如红人明确接受了广告主提出的条款），才可填 contractUpdate，且 additionalTerms / sectionOverrides 必须用**正式英文**、忠实转述已经确认的内容，不得扩写或添加未确认的权利。
   - 与既有固定条款冲突的，用 sectionOverrides 直接给出该条款的完整替换文本（含编号，如 "3.2 Payment Timing. ..."）；不冲突的新增内容用 additionalTerms。
   - 若只是红人单方面提出、广告主尚未确认，**禁止**填 contractUpdate。
+
+【推荐邀请的专属回复】
+若上一封是单独的推荐邀请，对方表示有兴趣、问如何介绍时，返回 referral_instructions，body 仅致谢，fallbackBody 为 null；不能声称已经发了其他邮件。不要追问本人的报价或重启合作。拒绝或仅致谢不发送推荐说明。仅涉及推荐时 updates 和 agentEvents 均为空。本规则优先于短回复规则。
 
 【正文为空 / 自动回复 / 非实质性回复】
 - 若 email.bodyText 为空、极短（少于 15 个有效字符）或明显是自动回复（subject/body 含 "Thank you for your email"、"We value your message"、"Out of office"、"Automatic reply"、"Auto-Reply" 等）：
