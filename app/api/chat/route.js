@@ -4,7 +4,7 @@ import { AgentRouter } from "../../../lib/utils/agent-router.js";
 import { getAuthenticatedAdvertiserUser } from "../../../lib/auth/advertiser-auth-http.js";
 import { assertUserCanAccessSession } from "../../../lib/auth/session-access.js";
 
-import { appendCampaignEmailRound } from "../../../lib/db/campaign-session-dao.js";
+import { appendCampaignEmailRound, updateCampaignSession } from "../../../lib/db/campaign-session-dao.js";
 import { findCampaignEmailRound } from "../../../lib/chat/session-messages.js";
 
 export const dynamic = "force-dynamic";
@@ -42,6 +42,10 @@ export async function POST(req) {
     const context = sessionId
       ? { ...rawContext, sessionId, advertiserAuth }
       : { ...rawContext, advertiserAuth };
+    // A preview from a stale browser tab must never publish over later edits.
+    if (sessionAccess && rawContext.previewToken && rawContext.previewToken !== sessionAccess.context?.previewToken) {
+      return NextResponse.json({error:"投放信息已更新，请刷新后核对最新预览。"}, {status:409});
+    }
     const stream = body.stream !== false; // 默认启用流式传输
 
     if (!messages.length) {
@@ -65,6 +69,17 @@ export async function POST(req) {
       return NextResponse.json({ error: "此查询请求标识已经使用。" }, { status: 409 });
     }
     const finish = async (result) => {
+      if (sessionId && result.context?.creationDraft && !result.context.published) {
+        const { advertiserAuth: ignoredAuth, sessionId: ignoredId, ...draft } = result.context;
+        const assistantMessage = {
+          role:"assistant", name:"Bin", content:result.reply, createdAt:new Date().toISOString(),
+        };
+        const savedDraft = await updateCampaignSession(sessionId, {
+          context:draft, messages:[...messages,assistantMessage],
+        });
+        if (!savedDraft.success) throw new Error("草稿未保存，请重试");
+        return {...result,context:draft,userMessage:last,assistantMessage};
+      }
       if (!sessionId || last?.role !== "user" || typeof last.content !== "string" ||
           result.thinking?.subAgentResult?.action !== "query_campaign_creator_email" ||
           !result.thinking.subAgentResult.success) return result;

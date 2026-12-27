@@ -682,7 +682,7 @@ function cloneWelcomeMessages() {
       role: "assistant",
       name: "Bin",
       content:
-        "您好，我是Bin，告诉我您想推广的产品链接，我来帮您发布campaign！",
+        "您好，我是Bin，告诉我您想推广的产品链接或产品名称，以及平台、地区、预算和其他要求。我会一起整理，等您确认后再发布。",
     },
   ];
 }
@@ -6906,6 +6906,12 @@ export default function HomePage() {
     if (sessionIdForChat) {
       try {
         const bundle = await fetchSessionBundleFromServer(sessionIdForChat);
+        if (chatContext.previewToken && bundle.context.previewToken !== chatContext.previewToken) {
+          setMessages(bundle.messages);
+          setContext(bundle.context);
+          window.alert("投放信息已更新，请核对最新内容后再操作。");
+          return;
+        }
         baseMessages = bundle.messages;
         chatContext = bundle.context;
         currentSessionCreatedAtRef.current = bundle.createdAt || null;
@@ -9975,6 +9981,21 @@ export default function HomePage() {
                 </div>
                 );
               })}
+              {!loading && context?.workflowState === "campaign_preview" && context.previewToken && (
+                <div style={{display:"flex",gap:10,margin:"12px 0 20px"}}>
+                  <button type="button" disabled={!!input.trim() || !!pendingChatAttachments.length}
+                    onClick={() => runChatSend("确认发布")}
+                    style={{border:0,borderRadius:10,padding:"10px 20px",background:"#171717",color:"white",cursor:"pointer"}}>
+                    确认发布
+                  </button>
+                  <button type="button" onClick={() => {
+                    inputTextAreaRefFooter.current?.focus();
+                    if (!input) setInput("请修改：");
+                  }} style={{border:"1px solid #ddd",borderRadius:10,padding:"10px 20px",background:"white",cursor:"pointer"}}>
+                    修改信息
+                  </button>
+                </div>
+              )}
               <div ref={messagesEndRef} />
             </div>
             
@@ -11146,10 +11167,10 @@ export default function HomePage() {
                                 <span style={{ fontWeight: 600 }}>佣金：</span>
                                 {campaignSummary?.commission ?? "未设置"}
                               </div>
-                              <div style={{ marginBottom: 4 }}>
+                              {campaignSummary?.pricingStrategy && <div style={{ marginBottom: 4 }}>
                                 <span style={{ fontWeight: 600 }}>单位红人报价策略：</span>
-                                {campaignSummary?.pricingStrategy ?? "未设置"}
-                              </div>
+                                {campaignSummary.pricingStrategy}
+                              </div>}
                               <div style={{ marginBottom: 4 }}>
                                 <span style={{ fontWeight: 600 }}>单位红人可接受最高报价：</span>
                                 {campaignSummary?.quoteLimit ?? "无限制"}
@@ -11176,7 +11197,7 @@ export default function HomePage() {
                               </div>
                               <div style={{ marginBottom: 12 }}>
                                 <span style={{ fontWeight: 600 }}>红人帐号类型要求：</span>
-                                {profileAccountType || "未设置"}
+                                <span style={{ whiteSpace: "pre-wrap" }}>{profileAccountType || "未设置"}</span>
                               </div>
 
                               <div style={{ fontWeight: 600, marginBottom: 6, color: "#374151" }}>

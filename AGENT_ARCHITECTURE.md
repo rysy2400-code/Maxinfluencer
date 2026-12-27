@@ -1,4 +1,19 @@
-# 多 Agent 架构说明
+# Campaign 创建和执行
+
+新建 Campaign 由 `lib/agents/campaign-creation-agent.js` 统一处理。路由只在发布成功后切换到执行 Agent。历史分阶段 Agent 文件保留供旧测试和兼容使用，新建流程不再调用。
+
+- `web_search` 读取用户提供的产品链接，也可以按产品名称查找官网。网页不可用时由广告主补充。只有在可信的本地 TUN 使用合成 DNS 地址时才启用 `CAMPAIGN_SEARCH_TUN=1`。
+- `creationDraft` 保存本轮及此前已收集的字段。服务端统一校验，集中补问，生成预览。确认绑定会话、广告主用户和预览内容，修改后需重新确认。
+- `publish_campaign` 检查重复发布和产品链接，保存 Campaign 及汇报配置。新记录在 `campaign_info` 中使用 `creationVersion: 2`，固定先询价。历史记录保留原策略。
+- `lib/campaign/creation-markets.js` 维护地区和语区预设。英语区默认美、英、加、澳、新西兰、爱尔兰。完整列表保存在 `campaign_info.countries`，主地区和主平台取各自的第一项。
+- 红人画像同时保存可读文本、类型、排除条件、筛选模式和分平台播放门槛。执行阶段的关键词生成和匹配分析读取同一份画像。
+
+运行 `node scripts/test-single-agent-creation.mjs` 可离线验证草稿、确认、入库参数及筛选规则。测试使用模拟模型和数据库连接。
+
+---
+
+## 旧版多 Agent 架构记录
+
 
 ## Phase 1-3 完成内容
 
