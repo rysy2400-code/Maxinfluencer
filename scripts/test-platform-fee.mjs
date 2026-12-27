@@ -18,26 +18,19 @@ function assert(cond, msg) {
   }
 }
 
-assert(PLATFORM_FEE_RATE_PLATFORM === 0.05, "platform rate is 5%");
-assert(PLATFORM_FEE_RATE_USER === 0.01, "user rate is 1%");
-assert(resolvePlatformFeeRate(INFLUENCER_SOURCE_USER) === 0.01, "user source -> 1%");
-assert(resolvePlatformFeeRate("web_search") === 0.05, "platform source -> 5%");
-assert(calcPlatformFee(100) === 5, "default fee on 100 is 5%");
-assert(calcPlatformFee(100, INFLUENCER_SOURCE_USER) === 1, "user fee on 100");
-assert(calcPlatformFee(0) === 0, "fee on 0");
-assert(calcPlatformFee(null) === 0, "fee on null");
-
-const split = splitChargeAmounts(100);
-assert(split.influencerAmount === 100, "influencer 100");
-assert(split.platformFeeAmount === 5, "platform 5");
-assert(split.platformFeeRate === 0.05, "platform rate snapshot");
-assert(split.totalDeduct === 105, "total 105");
-
-const splitUser = splitChargeAmounts(100, INFLUENCER_SOURCE_USER);
-assert(splitUser.platformFeeAmount === 1, "user platform 1");
-assert(splitUser.totalDeduct === 101, "user total 101");
-
-const split2 = splitChargeAmounts(33.33);
-assert(split2.platformFeeAmount === 1.67, "round platform fee");
-
-console.log("✅ test-platform-fee.mjs passed");
+assert(PLATFORM_FEE_RATE_PLATFORM === 0.10, "platform rate");
+assert(PLATFORM_FEE_RATE_USER === 0.10, "user rate");
+for (const source of [undefined, INFLUENCER_SOURCE_USER, "web_search"]) {
+  assert(resolvePlatformFeeRate(source) === 0.10, "10% for all sources");
+  assert(calcPlatformFee(0, source) === 0, "zero fee");
+  assert(calcPlatformFee(null, source) === 0, "missing amount");
+  const split = splitChargeAmounts(100, source);
+  assert(split.influencerAmount === 100, "creator fee unchanged");
+  assert(split.platformFeeAmount === 10, "platform fee");
+  assert(split.platformFeeRate === 0.10, "ledger snapshot");
+  assert(split.totalDeduct === 110, "total debit");
+  assert(splitChargeAmounts(33.33, source).platformFeeAmount === 3.33, "rounding");
+}
+assert(calcPlatformFee(100, 0.01) === 1, "historical 1% snapshot");
+assert(calcPlatformFee(100, 0.05) === 5, "historical 5% snapshot");
+console.log("platform fee checks passed");

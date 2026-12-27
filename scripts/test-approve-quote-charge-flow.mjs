@@ -166,14 +166,14 @@ const ADVERTISER = { balance_amount: 1000, balance_currency: "USD", credit_limit
   assert(Number(conn.calls.ledgerInsert?.params?.[1]) === 0, "0 固定费流水金额为 0");
 }
 
-// 场景 2：有固定费（平台发现的 5% 服务费）仍按原口径扣款
-{
+// 场景 2：有固定费（两种来源均按 10% 扣款）
+for (const source of ["web_search", "user_upload"]) {
   const execution = {
     stage: "quote_submitted",
     flat_fee: 500,
     commission_percent: 10,
     currency: "USD",
-    source: "web_search",
+    source,
     quote_origin: null,
     tiktok_username: "paid_creator",
     influencer_id: "1",
@@ -187,8 +187,9 @@ const ADVERTISER = { balance_amount: 1000, balance_currency: "USD", credit_limit
     advertiserId: 1,
   });
   assert(result.success, `有固定费应同意成功：${result.message || ""}`);
-  assert(result.chargedAmount === 525, "固定费 500 + 5% 服务费 = 扣 525");
-  assert(result.balanceAfter === 475, "余额扣减正确");
+  assert(result.chargedAmount === 550, "固定费 500 + 10% 服务费 = 扣 550");
+  assert(conn.calls.ledgerInsert.params[8] === 0.10, "新流水应保存 10%");
+  assert(result.balanceAfter === 450, "余额扣减正确");
   assert(conn.calls.advertiserUpdates.length === 1, "有固定费才更新余额");
   assert(readApprovedTerms(conn).currency === "USD", "有固定费条款快照带币种");
 }
@@ -256,7 +257,7 @@ const ADVERTISER = { balance_amount: 1000, balance_currency: "USD", credit_limit
     quoteOptionId: "opt-b",
   });
   assert(result.success, `选中多方案后应可同意：${result.message || ""}`);
-  assert(result.chargedAmount === 630, "选中 600 美元方案，扣款应为 630");
+  assert(result.chargedAmount === 660, "选中 600 美元方案，扣款应为 660");
   const approvedTerms = readApprovedTerms(conn);
   assert(approvedTerms.quoteOptionId === "opt-b", "条款快照必须带选中方案 ID");
   assert(approvedTerms.deliverables?.note === "5-minute film", "条款快照使用选中方案交付结果");

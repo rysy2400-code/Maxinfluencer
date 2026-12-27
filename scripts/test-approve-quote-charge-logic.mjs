@@ -20,8 +20,8 @@ const campaign = { campaignInfo: { influencerPricing: { mode: "flat_fee" } } };
 const platformRow = { flat_fee: 100, currency: "USD", source: "web_search" };
 const platformCharge = resolveQuoteApproveCharge(campaign, platformRow);
 assert(platformCharge.ok, "platform charge ok");
-assert(platformCharge.platformFeeAmount === 5, "platform fee 5");
-assert(platformCharge.chargeAmount === 105, "platform total 105");
+assert(platformCharge.platformFeeAmount === 10, "platform fee 10");
+assert(platformCharge.chargeAmount === 110, "platform total 110");
 
 const counterPendingRow = {
   flat_fee: 200,
@@ -38,8 +38,8 @@ assert(pendingCounterCharge.influencerAmount === 1050, "pending advertiser count
 const userRow = { flat_fee: 100, currency: "USD", source: INFLUENCER_SOURCE_USER };
 const userCharge = resolveQuoteApproveCharge(campaign, userRow);
 assert(userCharge.ok, "user charge ok");
-assert(userCharge.platformFeeAmount === 1, "user fee 1");
-assert(userCharge.chargeAmount === 101, "user total 101");
+assert(userCharge.platformFeeAmount === 10, "user fee 10");
+assert(userCharge.chargeAmount === 110, "user total 110");
 assert(userCharge.influencerSource === INFLUENCER_SOURCE_USER, "source snapshot");
 
 // 报价为 0（免费合作 / 产品置换）：非纯佣金模式下也允许同意，且不扣款
@@ -109,7 +109,7 @@ const feePlusCommissionCharge = resolveQuoteApproveCharge(
   campaignNowAskQuote,
   feePlusCommissionRow
 );
-assert(feePlusCommissionCharge.chargeAmount === 1050, "固定费 1000 → 扣 1050");
+assert(feePlusCommissionCharge.chargeAmount === 1100, "固定费 1000 → 扣 1100");
 assert(feePlusCommissionCharge.commissionPercent === 10, "回传佣金口径（有固定费）");
 
 // 回归：同意时写入 last_event.approvedTerms 的条款快照必须带币种
@@ -121,10 +121,10 @@ assert(zeroFeeSnapshot.fixedFeeUsd === 0, "0 固定费快照固定费为 0");
 assert(zeroFeeSnapshot.commissionPercent === 10, "0 固定费快照佣金 10%");
 assert(zeroFeeSnapshot.chargedAmount === 0, "0 固定费快照扣款 0");
 
-const feeSnapshot = buildApprovedTermsSnapshot(feePlusCommissionCharge, -1050);
+const feeSnapshot = buildApprovedTermsSnapshot(feePlusCommissionCharge, -1100);
 assert(feeSnapshot.currency === "USD", "有固定费快照币种为 USD");
 assert(feeSnapshot.fixedFeeUsd === 1000, "有固定费快照固定费 1000");
-assert(feeSnapshot.chargedAmount === 1050, "扣款金额取绝对值");
+assert(feeSnapshot.chargedAmount === 1100, "扣款金额取绝对值");
 
 const fallbackCurrencySnapshot = buildApprovedTermsSnapshot({ fixedFeeUsd: 0 }, 0);
 assert(fallbackCurrencySnapshot.currency === "USD", "币种缺失时兜底 USD");
@@ -132,7 +132,7 @@ assert(fallbackCurrencySnapshot.currency === "USD", "币种缺失时兜底 USD")
 // 同意时的交付结果快照：取该执行行 quote_negotiation 上最新的 deliverables
 const snapshotWithDeliverables = buildApprovedTermsSnapshot(
   feePlusCommissionCharge,
-  1050,
+  1100,
   {
     quote_negotiation: [
       { role: "influencer", amount: 1000, currency: "USD" },
@@ -160,7 +160,7 @@ assert(
   "approvedTerms 快照应带上素材授权天数"
 );
 assert(
-  buildApprovedTermsSnapshot(feePlusCommissionCharge, 1050, {
+  buildApprovedTermsSnapshot(feePlusCommissionCharge, 1100, {
     quote_negotiation: [{ role: "influencer", amount: 1000 }],
   }).deliverables === undefined,
   "没有交付结果时不写 deliverables 字段"

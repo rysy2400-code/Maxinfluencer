@@ -12,6 +12,7 @@ import { setTimeout as delay } from "node:timers/promises";
  *   node scripts/poll-influencer-replies.js
  */
 
+import { pollRoute } from "../lib/referrals/mail.js";
 import dotenv from "dotenv";
 import path from "path";
 import { fileURLToPath } from "url";
@@ -223,6 +224,9 @@ async function pollOnce(allAccounts, sharedAccount, connectedClient, minUid, onS
         continue;
       }
 
+      const referralRoute = await pollRoute(msg, accountEmail);
+      if (referralRoute) msg.to = REPLY_HANDOFF_MAILBOX;
+      const advertiserReply = referralRoute === "reply" || referralRoute === "alias";
       const sharedInbox = String(msg.to || "").trim().toLowerCase() === REPLY_HANDOFF_MAILBOX;
       const parentId = cleanMessageId(msg.inReplyTo);
       const [brandParent] = sharedInbox && parentId
@@ -233,8 +237,8 @@ async function pollOnce(allAccounts, sharedAccount, connectedClient, minUid, onS
           [parentId, `<${parentId}>`, fromNormalized]
         )
         : [];
-      let influencerId = brandParent ? null : await resolveInfluencerIdByEmail(msg.from);
-      if (!influencerId && !brandParent) {
+      let influencerId = brandParent || advertiserReply ? null : await resolveInfluencerIdByEmail(msg.from);
+      if (!influencerId && !brandParent && !advertiserReply) {
         const deep = await resolveInfluencerIdForInboundEmail({
           fromEmail: msg.from,
           inReplyTo: msg.inReplyTo,
@@ -246,7 +250,7 @@ async function pollOnce(allAccounts, sharedAccount, connectedClient, minUid, onS
 
       // 归属失败：退信直接跳过；真实邮件进“待确认队列”，不进入 LLM 处理
       const bounce = isBounceEmail(msg.from, msg.subject);
-      const checkBrandInquiry = sharedInbox && !influencerId && !bounce && !parentId;
+      const checkBrandInquiry = sharedInbox && !influencerId && !bounce && (!parentId || advertiserReply);
       const eventStatus = influencerId || checkBrandInquiry ? "pending" : "skipped";
       const eventError = influencerId || checkBrandInquiry
         ? null
@@ -309,7 +313,7 @@ async function pollOnce(allAccounts, sharedAccount, connectedClient, minUid, onS
         );
         const eventId = idRows && idRows[0] ? idRows[0].id : null;
 
-        if (eventId && !influencerId && !bounce) {
+        if (eventId && !influencerId && !bounce && !advertiserReply) {
           await enqueueUnattributedEmail({
             eventId,
             fromEmail: msg.from,

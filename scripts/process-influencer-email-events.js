@@ -1,3 +1,6 @@
+import { handleReferral } from "../lib/referrals/mail.js";
+import { flush as flushReferrals } from "../lib/referrals/outbox.js";
+import { offersEnabled, offer, instructions } from "../lib/referrals/program.js";
 import { applyQuoteBudget } from "../lib/execution/quote-budget-reply.js";
 import { setTimeout as delay } from "node:timers/promises";
 /**
@@ -9,7 +12,7 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import dotenv from "dotenv";
 import path from "path";
-import { fileURLToPath } from "url";
+import { fileURLToPath, pathToFileURL } from "url";
 import { queryTikTok } from "../lib/db/mysql-tiktok.js";
 import {
   SQL_EXECUTION_CREATOR_MATCH_E,
@@ -265,7 +268,8 @@ dotenv.config({ path: path.join(projectRoot, ".env.local") });
 const MAX_RUNTIME_MS =
   Number(process.env.PROCESS_EMAIL_EVENTS_MAX_RUNTIME_MS || 900000) || 900000;
 const WATCH_QUEUE = process.argv.includes("--watch");
-if (!WATCH_QUEUE) setTimeout(() => {
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isMain && !WATCH_QUEUE) setTimeout(() => {
   console.error(
     `[ProcessInfluencerEmailEvents] 运行超时（${Math.round(
       MAX_RUNTIME_MS / 1000
@@ -1428,7 +1432,7 @@ async function loadBusinessProfileMailSteps(influencerId, eventId) {
         AND ((direction = 'influencer' AND event_type = 'email_inbound'
               AND (JSON_EXTRACT(payload, '$.businessMailboxResponse') IS NOT NULL
                 OR JSON_EXTRACT(payload, '$.businessMailboxDeclineReason') IS NOT NULL))
-          OR (direction = 'bin' AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.businessProfileMailStep')) IN ('profile_questions', 'mailbox_invite', 'decline_feedback')
+          OR (direction = 'bin' AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.businessProfileMailStep')) IN ('profile_questions', 'mailbox_invite', 'decline_feedback', 'referral_offer', 'referral_instructions')
         AND ((event_type = 'email_outbound' AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.status')) = 'succeeded')
           OR (event_type = 'draft_outbound' AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.status')) = 'approved_sent')
           OR (event_type = 'draft_outbound' AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.status')) = 'drafted'
@@ -1439,7 +1443,7 @@ async function loadBusinessProfileMailSteps(influencerId, eventId) {
   return rows;
 }
 
-async function applyBusinessProfileMailStep({ decision, event, influencerId, steps, markdown, profile }) {
+export async function applyBusinessProfileMailStep({ decision, event, influencerId, steps, markdown, profile, referralEligible }) {
   const followup = decision.businessProfileFollowup || {};
   const hasStep = (step) => steps.some((entry) => entry.step === step);
   const inviteSent = steps.some((entry) =>
@@ -1462,32 +1466,42 @@ async function applyBusinessProfileMailStep({ decision, event, influencerId, ste
 
   const allowed = {
     profile_questions: !hasStep("profile_questions"),
-    mailbox_invite: !hasStep("mailbox_invite") &&
+    referral_instructions: offersEnabled() && steps.some(x=>x.step==="referral_offer" && ["succeeded","approved_sent"].includes(x.deliveryStatus)) && !followup.explicitDecline && !decision.profileDelta?.doNotContact,
+    referral_offer: offersEnabled() && referralEligible && !hasStep("referral_offer") &&
+      !followup.explicitDecline && !decision.profileDelta?.doNotContact &&
       isBusinessMailboxProfileReady(profile?.saved ? profile.profileMarkdown : markdown),
     decline_feedback: inviteSent && followup.explicitDecline === true &&
       !candidateReason && !hasStep("decline_feedback") && !steps.some((entry) => entry.declineReason),
   };
-  if (!Array.isArray(decision.outboundEmails)) return;
+  if (!Array.isArray(decision.outboundEmails)) decision.outboundEmails = [];
   const eligibleReply = influencerId && !isLikelyAutoReply(event.subject, event.body_text) &&
-    !isBodyEffectivelyEmpty(event.body_text) && !decision.systemQuoteResponses?.length;
+    Boolean(event.body_text?.trim()) && !decision.systemQuoteResponses?.length;
+  const from = String(event.from_email || "").trim().toLowerCase();
+  const [alias] = allowed.referral_instructions && decision.outboundEmails.some(e => e?.businessProfileMailStep === "referral_instructions")
+    ? await queryTikTok("SELECT email FROM bin_referral_alias WHERE creator_id=?", [influencerId]) : [];
   const used = new Set();
   decision.outboundEmails = decision.outboundEmails.flatMap((email) => {
     if (!email) return [];
     const step = email.businessProfileMailStep;
     if (!step) return [email];
     const to = String(email.to || event.from_email || "").trim().toLowerCase();
-    const from = String(event.from_email || "").trim().toLowerCase();
-    if (!eligibleReply || !from || to !== from || used.has(step)) return [];
+    if (!eligibleReply || !from || to !== from || used.has(step) || (step !== "referral_instructions" && isBodyEffectivelyEmpty(event.body_text))) return [];
     used.add(step);
     const body = String(email.body || email.bodyText || "");
-    const hasMailbox = body.toLowerCase().includes(REPLY_HANDOFF_MAILBOX);
-    if (Object.hasOwn(allowed, step) && allowed[step] && body.trim() &&
-        (step !== "mailbox_invite" || hasMailbox)) {
+    if (Object.hasOwn(allowed, step) && allowed[step] && body.trim()) {
+      if (step === "referral_offer" || step === "referral_instructions") {
+        const zh = decision.outboundLanguage === "zh" || /[一-龥]/.test(event.body_text || "");
+        const note = step === "referral_offer" ? offer(zh) : instructions(zh,alias?.email);
+        const base = String(email.fallbackBody || body).trim();
+        const signoff = base.match(/\n+(?:Best(?: regards)?|Warmly|Regards|Cheers|祝好)[,!！ ，]*\n[\s\S]*$/i);
+        return [{...email,body:[signoff ? base.slice(0,signoff.index) : base,note,signoff?.[0].trim() || "Bin"].filter(Boolean).join("\n\n")}];
+      }
       return [email];
     }
     const fallback = typeof email.fallbackBody === "string" ? email.fallbackBody.trim() : "";
     return fallback ? [{ ...email, body: fallback, businessProfileMailStep: null }] : [];
   });
+
 }
 
 async function processBrandInquiry(event) {
@@ -1577,6 +1591,11 @@ async function processEvent(event) {
       [event.id, event.influencer_id]
     );
     if (!claim.affectedRows) return;
+    if (!isLikelyAutoReply(event.subject,event.body_text) &&
+        await handleReferral(event,{attachments:fetchAttachmentsForEvent})) {
+      await markEventStatus(event.id,"succeeded",null);
+      return;
+    }
   }
   if (!event.influencer_id) {
     await processBrandInquiry(event);
@@ -1637,14 +1656,17 @@ async function processEvent(event) {
     preferredInReplyToMessageId: event.message_id || null,
   });
 
+  const referralEligible = offersEnabled() && influencerRow?.contactStatus !== "do_not_contact" &&
+    !businessProfileMailSteps.some(x => x.step === "referral_offer" || x.mailboxResponse === "declined");
   const payload = {
+    referralEligible,
     influencerId: canonicalEventInfluencerId || null,
     email: {
       from: event.from_email,
       to: event.to_email,
       subject: event.subject,
       bodyText: event.body_text,
-      bodyEffectivelyEmpty: isBodyEffectivelyEmpty(event.body_text),
+      bodyEffectivelyEmpty: isBodyEffectivelyEmpty(event.body_text) && !businessProfileMailSteps.some(x=>x.step==="referral_offer"),
       likelyAutoReply: isLikelyAutoReply(event.subject, event.body_text),
       messageId: event.message_id,
       inReplyTo: event.in_reply_to,
@@ -1832,7 +1854,7 @@ ${influencerAgentBasePrompt}
         "to": "influencer@example.com",    // 可选，默认发给当前邮件的 from
         "subject": "Re: xxx",              // 可选，如不确定可以留空，由系统统一使用线程标题
         "body": "完整邮件正文（使用 outboundLanguage 指定的语言）",
-        "businessProfileMailStep": "profile_questions|mailbox_invite|decline_feedback|null",
+        "businessProfileMailStep": "profile_questions|referral_offer|referral_instructions|null",
         "fallbackBody": "带以上步骤时，另给完整普通业务回信作兜底，省去对应步骤；无需普通回复则填 null",
         "inReplyTo": "原邮件的 Message-ID（可选，如果不填则默认回复当前这封邮件）",
         "reason": "简要说明为什么要发这封邮件"
@@ -1918,9 +1940,11 @@ ${influencerAgentBasePrompt}
 - 结合本封来信、历史、已有档案和收发记录，预判本封更新后哪些资料会齐全。集中补问、邀请、问拒绝原因写在完整正文落款之前，各只出现一次。
 - profile_questions：首次实质回复后，一次补问未回答的核心资料：合作账号、至少一种内容形式及起步价、偏好品类、长期排除（可明确无/按项目判断）、通常交付周期、近期可接单窗口、常住国家。已有账号直接使用。YouTube 红人已知频道、账号或可确认频道归属的公开视频时，绝不重复问 YouTube 主页；可选问还有哪些平台接受合作。只问未知项，允许跳过。首次补问绝不索取收件人姓名、地址、电话或其他寄样信息。
 - 寄样信息属于商务资料，使用单独的主档 shippingInfo 字段。仅明确确认合作、进入实体商品寄样阶段后才询问。常住地使用 confirmedResidenceCountry，已有则不问。常住地、近期窗口都属于核心商务资料。
-- mailbox_invite：只有至少一个已确认的合作平台账号和至少一种有对应平台、形式、明确可复用起步价的报价才邀请。其他核心资料可以继续补充，不影响邀请资格。只有一次；尚未发送或待审核才可拟邀约。自愿在主页挂 ${REPLY_HANDOFF_MAILBOX}，说明协助和品牌沟通、优先推荐适合机会，报价与接单本人确认。无需让品牌在来信注明账号。不要保证商单，不要求 Gmail 授权。
-- 一封有邀请也需要补问时，标为 mailbox_invite，仍只写一封正文，避免把邀请和多项资料一起堆给红人。无邀请的首次集中补问标为 profile_questions。被拦截时 fallbackBody 只含普通业务与合适的资料补问，绝不含邀请。若没有普通事项可回，fallbackBody 留空。
-- 红人明确接受此前已发送的邀请时标 accepted=true；明确拒绝才标 explicitDecline=true，有理由就以最短完整原文记为 declineReason。仅对没有给原因的明确拒绝，且未问过、未要求结束话题时，最多加一句可选反馈并标 decline_feedback。沉默、不确定或拒绝具体商单均不算拒绝挂邮箱。
+- 禁止主动邀请转发代拟回复、授权 Gmail、添加通用邮箱或自行承诺收益。保留被动邮件助手。仅在对方明确要求时处理 Gmail 授权。
+- referral_offer：referralEligible=true，红人已提供账号及明确常规报价，本轮补充商务资料且不需追问时，标记一次。不要用于催进度、仅致谢、议价、拒绝或争议。此前已经邀请或拒绝则跳过。
+- referral_instructions：历史已发 referral_offer 且对方明确想了解推荐奖励或表示愿意推荐品牌时使用。笼统致谢、同意当前项目不算。对方拒绝则不再邀请。
+- 以上两种推荐步骤由系统发送固定说明。body 和 fallbackBody 都只写正常商务回信，不写推荐内容。如果仅需介绍推荐操作，body 写简短致谢，fallbackBody 留空。
+- 单独转发的品牌邀约仅为准备介绍文案，不得联系原发件人。红人单独转发并有推荐意愿，或对上一封单独邀请明确回复 yes，可以标记 referral_instructions。注意推荐奖励和项目佣金分开。禁止承诺自动付款。
 - 自动回复、仅确认收到、已要求停止联系、无合适机会、商单状态要求静默时，不生成这些步骤。邮件语言跟随红人。
 
 - updates 会被写入 tiktok_advertiser_agent_event，由后台 worker 落库；**stage 变更受状态机约束**，越权变更会被拦截，但报价/寄样/草稿/视频链接等字段仍可能写入。
@@ -2138,7 +2162,7 @@ ${CONTENT_BRIEF_PRE_APPROVAL_PROMPT_RULES}
       influencerId: influencerRow ? canonicalEventInfluencerId : null,
       steps: businessProfileMailSteps,
       markdown: seedKnownPlatformProfiles(influencerRow?.businessProfileMarkdown, [influencerRow, ...platformIdentities].filter(Boolean)),
-      profile: maintenance.profile,
+      profile: maintenance.profile, referralEligible,
     });
     const coverage = getBusinessProfileCoverage(
       maintenance.profile?.saved ? maintenance.profile.profileMarkdown : seededBusinessProfileMarkdown,
@@ -2211,6 +2235,7 @@ async function main() {
     if (Date.now() >= reclaimAt) {
       await reclaimStaleProcessingEvents(Number(process.env.PROCESS_EMAIL_EVENTS_RECLAIM_MINUTES || 15) || 15);
       reclaimAt = Date.now() + 60_000;
+      await flushReferrals().catch(e=>console.error("Referral outbox",e.message));
     }
     if (active.size < MAX_PARALLEL_EMAIL_GROUPS) {
       const events = await fetchPendingEvents(MAX_PARALLEL_EMAIL_GROUPS - active.size, [...active.keys()]);
@@ -2226,7 +2251,7 @@ async function main() {
   }
 }
 
-main()
+if (isMain) main()
   .then(() => {
     console.log("[ProcessInfluencerEmailEvents] 本次处理完成。");
     process.exit(0);

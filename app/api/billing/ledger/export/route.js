@@ -35,7 +35,7 @@ export async function GET(req) {
       "Campaign",
       "红人",
       "红人合作费(USD)",
-      "平台服务费5%(USD)",
+      "平台服务费(USD)",
       "合计(USD)",
       "余额(USD)",
       "备注",

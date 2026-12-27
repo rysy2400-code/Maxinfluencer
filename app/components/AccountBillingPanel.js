@@ -553,6 +553,8 @@ export default function AccountBillingPanel({ open, onClose }) {
                           </td>
                           <td style={tableBodyCell}>
                             {row.type === "quote_approve" ? fmtUsd(Math.abs(row.platformFeeAmount)) : "—"}
+                            {row.type === "quote_approve" && row.platformFeeRate > 0 &&
+                              ` (${Number((row.platformFeeRate * 100).toFixed(4))}%)`}
                           </td>
                           <td style={tableBodyCell}>
                             {row.type === "top_up" ? fmtUsd(row.amount) : fmtUsd(-total)}
