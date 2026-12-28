@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { creatorReferralContext } from "../lib/referrals/creator-guidance.js";
+import { creatorReferralContext, currentReferralPrompt } from "../lib/referrals/creator-guidance.js";
 import { applyBusinessProfileMailStep } from "./process-influencer-email-events.js";
 
 process.env.BIN_REFERRALS_ENABLED = "1";
@@ -13,6 +13,9 @@ const guide = "referral_instructions";
 const first = "referral_first_try";
 const sent = step => ({ step, deliveryStatus: "succeeded" });
 const stages = [sent(offer), sent(guide)];
+const guidance = currentReferralPrompt({ referral: creatorReferralContext(event, [sent(offer)]) });
+assert.match(guidance, /回复品牌联系人，抄送 bin@binfluencer\.xyz/);
+assert.doesNotMatch(guidance, /自己可能获得奖励|你可能获得推荐奖励/);
 const body = "Sobre tu campaña aún no hay noticias. Si quieren más creadores, ponme en copia a bin@binfluencer.xyz.";
 async function reply(step, steps, options = {}) {
   const decision = { outboundEmails: [{ body, businessProfileMailStep: step, ...options.email }] };

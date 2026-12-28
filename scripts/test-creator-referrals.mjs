@@ -104,6 +104,7 @@ if (process.argv.includes("--mysql")) {
     );
     await handleReferral(intro, opts);
     assert.equal(sent[0].cc, intro.from_email);
+    assert.doesNotMatch(sent[0].text, /referral fee|referral reward|推荐奖励|推荐费|5%/i);
     await handleReferral(intro, opts);
     assert.equal(sent.length, 1);
     let n = 2;
