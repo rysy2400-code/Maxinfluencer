@@ -75,6 +75,9 @@ function createFakeConn(advertiser) {
     async rollback() {},
     release() {},
     async execute(sql, params = []) {
+      if (sql.includes("FROM tiktok_campaign_execution") && sql.includes("FOR UPDATE")) {
+        return [[globalThis.__APPROVE_TEST_LOCKED__ || globalThis.__APPROVE_TEST_EXECUTION__], []];
+      }
       if (sql.includes("FROM tiktok_advertiser_balance_ledger")) return [[], []];
       if (sql.includes("FROM tiktok_advertiser")) return [[advertiser], []];
       if (sql.includes("UPDATE tiktok_advertiser")) {
@@ -264,3 +267,27 @@ for (const source of ["web_search", "user_upload"]) {
 }
 
 console.log("✅ test-approve-quote-charge-flow.mjs passed");
+
+// An over-limit approval needs a matching portal preview, even with enough credit.
+{
+  const execution = { stage:"quote_submitted", currency:"USD", flat_fee:300,
+    quote_negotiation:[{role:"influencer",currency:"USD",amount:300}] };
+  const opts = {campaignId: CAMPAIGN_ID, influencerId:"test",advertiserId:1};
+  const conn = installFixtures({execution, advertiser: ADVERTISER});
+  globalThis.__APPROVE_TEST_CAMPAIGN__.campaignInfo.quoteLimit = {maxFlatFeeUsd:200};
+  const preview = await precheckQuoteApproveCharge({...opts,portalPreview:true});
+  assert(preview.budgetConfirmation?.amount === 300 && preview.budgetConfirmation.ceiling === 200,"preview");
+  const confirmed = {...opts,budgetConfirmation:preview.budgetConfirmation};
+  assert((await approveQuoteWithCharge(opts)).code === "over_budget","missing confirmation");
+  assert((await approveQuoteWithCharge({...opts,budgetConfirmation:{...preview.budgetConfirmation,amount:250}})).code === "over_budget","stale amount");
+  globalThis.__APPROVE_TEST_LOCKED__ = {...execution,flat_fee:400};
+  assert((await approveQuoteWithCharge(confirmed)).code === "quote_changed","price changed before debit");
+  delete globalThis.__APPROVE_TEST_LOCKED__;
+  assert(!conn.calls.ledgerInsert,"no charge before confirmation");
+  const approved=await approveQuoteWithCharge(confirmed);
+  assert(approved.success && approved.chargedAmount===330,"charge confirmed fee including service");
+  const poor = installFixtures({execution,advertiser:{...ADVERTISER,balance_amount:20}});
+  globalThis.__APPROVE_TEST_CAMPAIGN__.campaignInfo.quoteLimit = {maxFlatFeeUsd:200};
+  assert((await precheckQuoteApproveCharge({...opts,portalPreview:true})).code==="insufficient_balance","preview balance");
+  assert(!(await approveQuoteWithCharge(confirmed)).success && !poor.calls.ledgerInsert,"credit guard");
+}

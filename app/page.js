@@ -2526,6 +2526,15 @@ function ApproveQuoteContentBriefModal({
   );
 }
 
+function confirmBudgetOverride(confirmation, action) {
+  if (!confirmation) return true;
+  const { amount, ceiling, currency } = confirmation;
+  const detail = ceiling == null ? "当前预算上限无法核实"
+    : currency === "USD" ? `单人预算上限为 $${ceiling}，超出 $${Number((amount - ceiling).toFixed(4))}`
+    : `单人预算上限为 $${ceiling}，请核对外币折算金额`;
+  return window.confirm(`本次${action}金额为 ${currency} ${amount}，${detail}。\n仅对本红人本轮有效，不修改 Campaign 预算。确认${action}吗？`);
+}
+
 function counterQuoteTimeAgo(at) {
   const minutes = Math.floor((Date.now() - Date.parse(at)) / 60000);
   if (!Number.isFinite(minutes)) return "此前";
@@ -2625,7 +2634,9 @@ function ExecutionProgressRow({
         window.alert(result?.error || "无法同意该报价");
         return;
       }
+      if (!confirmBudgetOverride(result.budgetConfirmation, "同意合作")) return;
       setApproveChargePreview({
+        budgetConfirmation: result.budgetConfirmation,
         chargeAmount: result.chargeAmount,
         currentBalance: result.currentBalance,
       });
@@ -2848,9 +2859,9 @@ function ExecutionProgressRow({
     ? item.quoteNegotiation
     : [];
   const latestQuote = quoteNegotiation[quoteNegotiation.length - 1];
-  const waitingForInfluencerReply =
-    latestQuote?.role === "advertiser" && latestQuote?.type === "counter";
-  const canApproveReject = item.stage === "quote_submitted" && !item.budgetReview?.overBudget;
+  const manualPending = latestQuote?.role === "advertiser" && latestQuote?.type === "counter";
+  const waitingForInfluencerReply = manualPending || item.budgetReview?.status === "counter";
+  const canApproveReject = item.stage === "quote_submitted";
   const canReopenRejected = item.stage === "quote_rejected";
 
   const renderQuoteOptionsTable = () => {
@@ -3134,6 +3145,7 @@ function ExecutionProgressRow({
         onConfirm={async (briefPayload) => {
           const result = await patchExecution("approveQuote", username, {
             ...briefPayload,
+            budgetConfirmation: approveChargePreview?.budgetConfirmation,
             source: "advertiser_portal",
             quoteOptionId: selectedQuoteOptionId || null,
           });
@@ -3283,7 +3295,7 @@ function ExecutionProgressRow({
           ) : null}
           {canApproveReject && quoteOptions.length > 1 && !selectedQuoteOptionId ? (
             <div style={{ fontSize: 11, color: "#B45309" }}>
-              请先选择一个报价方案，再同意合作。
+              请先选择一个报价方案，再还价或同意合作。
             </div>
           ) : null}
 
@@ -3363,22 +3375,28 @@ function ExecutionProgressRow({
                   type="button"
                   disabled={busy}
                   onClick={async () => {
-                    const amt = parseFloat(counterAmount, 10);
+                    const amt = Number(counterAmount);
                     if (!Number.isFinite(amt) || amt <= 0) {
                       window.alert("请输入有效正数金额");
                       return;
                     }
                     const currency = counterCurrency.trim() || "USD";
+                    if (quoteSelectionRequired && !selectedQuoteOptionId) {
+                      window.alert("请先选择本次还价对应的方案");
+                      return;
+                    }
                     if (waitingForInfluencerReply) {
-                      const previous = `${latestQuote.currency || item.currency || "USD"} ${latestQuote.amount}`;
-                      if (!window.confirm(
-                        `${counterQuoteTimeAgo(latestQuote.at)}，你向该红人还价 ${previous}，红人暂未回复。\n\n本次还价为 ${currency} ${amt}，确认继续还价吗？`
-                      )) return;
+                      const offered = item.budgetReview?.offeredAmount ?? item.budgetReview?.ceiling;
+                      const previous = manualPending
+                        ? `${counterQuoteTimeAgo(latestQuote.at)}，你已还价 ${latestQuote.currency || "USD"} ${latestQuote.amount}`
+                        : offered === 0 ? "Bin 已提出产品置换" : `Bin 已还价 USD ${offered}`;
+                      if (!window.confirm(`${previous}，红人暂未回复。\n本次还价为 ${currency} ${amt}，确认继续还价吗？`)) return;
                     }
                     setCounterSubmitted(false);
                     const result = await patchExecution("submitQuote", username, {
                       amount: amt,
                       currency,
+                      quoteOptionId: selectedQuoteOptionId,
                       expectedQuoteCount: quoteNegotiation.length,
                       reason: counterReason.trim() || undefined,
                     });
@@ -3802,16 +3820,22 @@ export default function HomePage() {
    * 规则：以「被操作卡片之后的第一张卡片」为锚（被操作卡片是最后一张时退化为前一张），
    * 目标屏幕位置＝被操作卡片原来的位置，这样卡片消失后后面的卡片顶上来、视线停在原处。
    */
-  const rememberExecutionListScroll = useCallback((influencerId) => {
+  const rememberExecutionListScroll = useCallback((influencerId, keepCurrent = false) => {
     if (typeof window === "undefined") return;
     const container = executionProgressListRef.current;
     if (!container) return;
     const anchor = { scrollTop: container.scrollTop, cardId: null, cardOffset: null };
-    const handle = String(influencerId || "").trim();
+    const top = container.getBoundingClientRect().top;
+    const firstVisible = !influencerId && Array.from(container.querySelectorAll('[id^="execution-row-"]'))
+      .find(el => el.getBoundingClientRect().bottom > top);
+    const handle = firstVisible ? firstVisible.id.slice("execution-row-".length) : String(influencerId || "").trim();
     if (handle) {
       const rowEl = document.getElementById(`execution-row-${handle}`);
       if (rowEl && container.contains(rowEl)) {
-        const containerTop = container.getBoundingClientRect().top;
+        const bounds = container.getBoundingClientRect();
+        const rect = rowEl.getBoundingClientRect();
+        if (rect.bottom <= bounds.top || rect.top >= bounds.bottom) return;
+        const containerTop = bounds.top;
         const rowOffset = rowEl.getBoundingClientRect().top - containerTop;
         const siblings = Array.from(
           container.querySelectorAll('[id^="execution-row-"]')
@@ -3819,7 +3843,7 @@ export default function HomePage() {
         const index = siblings.indexOf(rowEl);
         const nextEl = index >= 0 ? siblings[index + 1] : null;
         const prevEl = index > 0 ? siblings[index - 1] : null;
-        const targetEl = nextEl || prevEl;
+        const targetEl = keepCurrent ? rowEl : nextEl || prevEl;
         if (targetEl?.id) {
           anchor.cardId = targetEl.id;
           // next：它顶到被操作卡片的位置；prev：它自身位置不变
@@ -3869,6 +3893,7 @@ export default function HomePage() {
   useIsomorphicLayoutEffect(() => {
     if (!executionScrollAnchorRef.current) return;
     restoreExecutionListScroll();
+    executionScrollAnchorRef.current = null;
   }, [executionStatus, restoreExecutionListScroll]);
 
   // 组件卸载时清掉锚点定时器
@@ -4800,6 +4825,9 @@ export default function HomePage() {
           executionCampaignSessionRef.current !== boundSessionId ||
           String(data.campaignId) !== String(cid)
         ) return;
+        if (!executionLocateStageRef.current && !pendingFocusExecutionUsernameRef.current) {
+          rememberExecutionListScroll(null, true);
+        }
         setExecutionStatus((prev) => {
           const next = mergeExecutionStatusPage(prev, data, stageKey, append, subTab);
           const previousCache = executionCacheRef.current.get(cid);
@@ -4830,7 +4858,7 @@ export default function HomePage() {
         }
       }
     },
-    [resolvedCampaignId, executionStatus, mergeExecutionStatusPage]
+    [resolvedCampaignId, executionStatus, mergeExecutionStatusPage, rememberExecutionListScroll]
   );
 
   useEffect(() => {
@@ -5515,7 +5543,7 @@ export default function HomePage() {
         setWorkLiveUnreadCount((c) => Math.min(c + 1, 99));
       }
       if (
-        !workLiveAutoSwitchedRef.current &&
+        binComputerViewRef.current !== "overview" && !workLiveAutoSwitchedRef.current &&
         !workLiveUserPinnedNonLiveRef.current
       ) {
         setBinComputerView("live");
@@ -6513,6 +6541,7 @@ export default function HomePage() {
       }
       return {
         ok: true,
+        budgetConfirmation: data.budgetConfirmation,
         chargeAmount: data.chargeAmount,
         currentBalance: data.currentBalance,
         balanceAfter: data.balanceAfter,
@@ -6531,27 +6560,26 @@ export default function HomePage() {
     async (action, influencerId, payload = {}) => {
       const cid = resolvedCampaignId;
       if (!cid) return;
-      // 选择报价方案只更新当前卡片，不发生移列；沿用“下一张卡片顶上”的锚点会导致自动跳卡。
-      if (action === "selectQuoteOption") {
-        executionScrollAnchorRef.current = null;
-        if (executionScrollAnchorTimerRef.current) {
-          window.clearTimeout(executionScrollAnchorTimerRef.current);
-          executionScrollAnchorTimerRef.current = null;
-        }
-      } else {
-        // 同意/拒绝等操作会移动或移出卡片，继续用滚动锚点避免列表跳动。
-        rememberExecutionListScroll(influencerId);
-      }
       setExecPatchingId(influencerId);
       try {
-        const res = await fetch(`/api/campaigns/${cid}/execution`, {
-          method: "PATCH",
-          credentials: "include",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ influencerId, action, payload }),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok || !data.success) throw new Error(data.error || "更新失败");
+        const submit = async (body) => {
+          const res = await fetch(`/api/campaigns/${cid}/execution`, {
+            method: "PATCH", credentials: "include",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ influencerId, action, payload: body }),
+          });
+          return res.json().catch(() => ({}));
+        };
+        let data = await submit(payload);
+        if (action === "submitQuote" && data.code === "confirm_counter_budget" && data.budgetConfirmation) {
+          if (resolvedCampaignIdRef.current !== cid || !confirmBudgetOverride(data.budgetConfirmation, "还价")) return { ok: false };
+          data = await submit({ ...payload, budgetConfirmation: data.budgetConfirmation });
+        }
+        if (!data.success) throw new Error(data.error || "更新失败");
+        if (resolvedCampaignIdRef.current !== cid) return { ok: true };
+        const selecting = action === "selectQuoteOption";
+        const moved = selecting && !!data.budgetReview?.overBudget !== (activePendingPriceSubTab === "overBudget");
+        rememberExecutionListScroll(influencerId, (selecting && !moved) || action === "submitQuote");
         setExecutionStatus((prev) => {
           if (!prev?.columns) return prev;
           // 操作期间用户切了 campaign：丢弃过期结果，避免把这张卡写进另一个 campaign
@@ -6572,9 +6600,15 @@ export default function HomePage() {
             if (index < 0) continue;
             currentColumn = key;
             currentRow = rows[index];
-            if (action === "selectQuoteOption") {
+            if (action === "selectQuoteOption" || action === "submitQuote") {
               rows[index] = {
                 ...currentRow,
+                ...(data.budgetReview !== undefined ? { budgetReview: data.budgetReview } : {}),
+                ...(data.quoteEntry ? { quoteNegotiation: [...(currentRow.quoteNegotiation || []), data.quoteEntry] } : {}),
+                ...(data.selectedQuoteOption ? {
+                  flatFeeUsd: data.selectedQuoteOption.amountUsd,
+                  latestDeliverables: data.selectedQuoteOption.deliverables,
+                } : {}),
                 selectedQuoteOptionId:
                   data.selectedQuoteOptionId || currentRow.selectedQuoteOptionId,
                 selectedQuoteOption:
@@ -6582,7 +6616,10 @@ export default function HomePage() {
                 selectedQuoteOptionAt:
                   data.selectedQuoteOptionAt || currentRow.selectedQuoteOptionAt,
               };
-              return { ...prev, columns };
+              const next = { ...prev, columns, totalByStage: data.totalByStage || prev.totalByStage };
+              const cached = executionCacheRef.current.get(cid);
+              executionCacheRef.current.set(cid, { ...cached, data: next });
+              return next;
             }
             rows.splice(index, 1);
             break;
@@ -6721,6 +6758,7 @@ export default function HomePage() {
       resolvedCampaignId,
       refreshAuthUser,
       rememberExecutionListScroll,
+      activePendingPriceSubTab,
     ]
   );
 
@@ -6957,7 +6995,7 @@ export default function HomePage() {
     setPendingChatAttachments([]);
     loadingRef.current = true;
     setLoading(true);
-    // 新一轮请求开始：允许本轮自动切一次「工作实况」
+    // 执行总览保持挂载，只更新工作实况未读数。
     workLiveAutoSwitchedRef.current = false;
     workLiveUserPinnedNonLiveRef.current = false;
 
@@ -7200,7 +7238,7 @@ export default function HomePage() {
                     return updated;
                   });
 
-                  // 执行阶段下：收到实时步骤时，更新「工作实况」提醒，并自动切换一次到工作实况
+                  // 执行总览只显示工作实况提醒，避免卸载当前列表。
                   if (
                     isExecutionPhaseGlobal &&
                     currentSessionIdRef.current === sessionIdForChat
@@ -7209,7 +7247,7 @@ export default function HomePage() {
                       setWorkLiveUnreadCount(prev => Math.min(prev + 1, 99));
                     }
                     if (
-                      !workLiveAutoSwitchedRef.current &&
+                      binComputerViewRef.current !== "overview" && !workLiveAutoSwitchedRef.current &&
                       !workLiveUserPinnedNonLiveRef.current
                     ) {
                       setBinComputerView("live");

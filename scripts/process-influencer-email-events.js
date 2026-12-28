@@ -2019,8 +2019,8 @@ ${influencerAgentBasePrompt}
   - note：无法归入上述字段的交付约定（如「同一条视频多平台分发」「发布前需脚本审核」），用简明中文写。
   - **禁止**把 Campaign 配置里的默认交付结果原样抄回来充数；只有红人来信带来新信息时才填写。
   - 交付范围与 Campaign 配置不一致时，以红人明确确认的口径写入，并在 note 中说明与 Campaign 默认值的差异。
-- hasQuoteLimit=true 表示有内部限制，禁止透露 eCPM、计算方法或总预算。首次明确报价正常提取，禁止主动砍价。quoteOrigin=commerce_profile_estimate 且 stage=quote_submitted 时尚未联系红人，禁止询问合作意愿。
-- 以下预算回复规则优先于常规报价确认规则。lastEvent.budgetReview.status=counter 表示 Bin 已发出还价。ceiling 为 0 表示免费赠品换取内容，保留 exchangeCommission 对应的佣金，禁止再追问固定费或写出零元金额；其他情况为最高固定费 ceiling。仅对本轮明确回应的对应 campaign 返回 updates，newStage=quote_submitted。同阶段更新仍必须填写 updates，红人未重复金额也要识别。明确接受原范围（即使只说 yes）填 budgetResponse="accept"，无金额时 flatFeeUSD=null；拒绝或坚持原价填 "decline"；报新价填 "counter" 并填实际 flatFeeUSD。不得把历史引文当作新报价。变更交付或仅询问细节不得推断接受或拒绝。status=closed 表示预算不符已结束，仅处理商务资料，不再询问合作意愿。
+- hasQuoteLimit=true 表示有内部限制，禁止透露 eCPM、计算方法或总预算。首次明确报价正常提取，禁止主动砍价。quoteOrigin=commerce_profile_estimate 且 stage=quote_submitted 且未手动还价时尚未联系红人，禁止询问合作意愿。
+- 以下预算回复规则优先于常规报价确认规则。lastEvent.budgetReview.status=counter 表示已发出还价。manual=true 时以品牌方本轮 offeredAmount、offeredCurrency 和 deliverables 为准，忽略原 ceiling。外币还价被接受时需提供折算的 flatFeeUSD。仅在非手动还价时使用以下 ceiling 规则。ceiling 为 0 表示免费赠品换取内容，保留 exchangeCommission 对应的佣金，禁止再追问固定费或写出零元金额；其他情况为最高固定费 ceiling。仅对本轮明确回应的对应 campaign 返回 updates，newStage=quote_submitted。同阶段更新仍必须填写 updates，红人未重复金额也要识别。明确接受原范围（即使只说 yes）填 budgetResponse="accept"，无金额时 flatFeeUSD=null；拒绝或坚持原价填 "decline"；报新价填 "counter" 并填实际 flatFeeUSD。不得把历史引文当作新报价。变更交付或仅询问细节不得推断接受或拒绝。status=closed 表示预算不符已结束，仅处理商务资料，不再询问合作意愿。
 - 当你将 newStage 设为 quote_submitted（红人接受邀约价或给出 counter 报价）时：
   - **必须**同时返回 outboundEmails，礼貌回复红人；
   - 正文必须说明：你已将其报价/意向**同步给品牌方**，**正在等待品牌确认**，确认后会再联系；请红人暂时**不要**开始制作素材；

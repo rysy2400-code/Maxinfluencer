@@ -1,3 +1,4 @@
+import { confirmationFor, matchesConfirmation, quoteBudget, selectedBudget, manualReview } from "../../../../../lib/execution/manual-quote.js";
 import { NextResponse } from "next/server";
 import {
   getCampaignCoreById,
@@ -135,10 +136,12 @@ export async function PATCH(req, { params }) {
     let stage = null;
     let lastEvent = null;
     let quoteAppend = null;
+    let expectedQuoteRow = null;
 
     switch (action) {
       case "precheckApproveQuote": {
         const precheck = await precheckQuoteApproveCharge({
+          portalPreview: true,
           campaignId,
           influencerId,
           advertiserId: auth.advertiserId,
@@ -161,6 +164,7 @@ export async function PATCH(req, { params }) {
           chargeAmount: precheck.chargeAmount,
           currentBalance: precheck.currentBalance,
           balanceAfter: precheck.balanceAfter,
+          budgetConfirmation: precheck.budgetConfirmation,
           influencerAmount: precheck.influencerAmount,
           platformFeeAmount: precheck.platformFeeAmount,
         });
@@ -190,15 +194,24 @@ export async function PATCH(req, { params }) {
           );
         }
         const selectedAt = new Date().toISOString();
-        await updateExecutionStage(campaignId, influencerId, {
+        const campaign = await getCampaignCoreById(campaignId);
+        if (!campaign) throw new Error("Campaign 不存在");
+        const budgetReview = selectedBudget(campaign, existing, option);
+        const saved = await updateExecutionStage(campaignId, influencerId, {
+          expectedQuoteRow: existing,
           lastEvent: {
+            budgetReview,
             selectedQuoteOptionId: option.optionId,
             selectedQuoteOptionAt: selectedAt,
             selectedQuoteOptionBy: auth.advertiserUserId || null,
           },
         });
+        if (!saved) return NextResponse.json({ success: false, error: "报价已更新，请刷新后重选" }, { status: 409 });
+        const counts = await loadCountsForResponse(campaignId);
         return NextResponse.json({
           success: true,
+          budgetReview,
+          totalByStage: counts.totalByStage,
           selectedQuoteOptionId: option.optionId,
           selectedQuoteOption: option,
           selectedQuoteOptionAt: selectedAt,
@@ -213,6 +226,10 @@ export async function PATCH(req, { params }) {
             { status: 404 }
           );
         }
+        if (existing.stage !== "quote_submitted") {
+          return NextResponse.json({ success: false, error: "当前阶段不可还价" }, { status: 409 });
+        }
+        expectedQuoteRow = existing;
         const negotiation = Array.isArray(existing.quote_negotiation)
           ? existing.quote_negotiation
           : (() => {
@@ -239,19 +256,37 @@ export async function PATCH(req, { params }) {
             { status: 400 }
           );
         }
+        const campaign = await getCampaignCoreById(campaignId);
+        if (!campaign) throw new Error("Campaign 不存在");
+        const currency = String(payload.currency || "USD").trim().toUpperCase();
+        const options = resolveQuoteOptionsFromRow(existing);
+        const selectedId = existing.lastEvent?.selectedQuoteOptionId;
+        const option = options.find(o => o.optionId === selectedId) || (options.length === 1 ? options[0] : null);
+        if (options.length > 1 && (!option || option.optionId !== payload.quoteOptionId)) {
+          return NextResponse.json({ success: false, error: "请先选择本次还价对应的方案" }, { status: 409 });
+        }
+        const budget = quoteBudget(campaign, existing, amount);
+        const required = confirmationFor(existing, budget, amount, option?.optionId, currency);
+        if (required && !matchesConfirmation(required, payload.budgetConfirmation)) {
+          return NextResponse.json({ success: false, code: "confirm_counter_budget",
+            budgetConfirmation: required, error: "请确认本次还价金额及预算" }, { status: 409 });
+        }
+        const at = new Date().toISOString();
+        const budgetReview = manualReview(campaign, existing, amount, currency, option, at);
+        lastEvent = { advertiserCounterQuoteAt: at, ...(budgetReview ? { budgetReview } : {}) };
         const reason =
           typeof payload.reason === "string" ? payload.reason.trim().slice(0, 2000) : "";
         quoteAppend = {
           role: "advertiser",
           amount,
-          currency: payload.currency || undefined,
+          currency, at, deliverables: option?.deliverables,
           reason: reason || null,
           type: "counter",
           expectedQuoteCount: negotiation.length,
           source: "advertiser_portal",
           updateFlatFee: false,
         };
-        lastEvent = { advertiserCounterQuoteAt: new Date().toISOString() };
+        payload.currency = currency;
         break;
       }
       case "reopenQuote": {
@@ -293,6 +328,7 @@ export async function PATCH(req, { params }) {
         break;
       case "approveQuote": {
         const chargeResult = await executeApproveQuote({
+          budgetConfirmation: payload.budgetConfirmation,
           campaignId,
           influencerId,
           advertiserId: auth.advertiserId,
@@ -542,6 +578,7 @@ export async function PATCH(req, { params }) {
       stage,
       lastEvent,
       quoteAppend,
+      expectedQuoteRow,
     });
 
     if (action === "submitQuote" && !updateResult?.quoteEntry) {
@@ -581,6 +618,7 @@ export async function PATCH(req, { params }) {
     return NextResponse.json({
       success: true,
       stage,
+      budgetReview: lastEvent?.budgetReview,
       quoteEntry: updateResult?.quoteEntry || null,
       flatFeeUsd: updateResult?.flatFeeUsd ?? null,
       currency: updateResult?.currency || null,
