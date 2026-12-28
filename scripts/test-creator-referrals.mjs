@@ -47,7 +47,7 @@ if (process.argv.includes("--mysql")) {
       )[0],
     );
     await setup(`CREATE TABLE tiktok_campaign_sessions(id VARCHAR(36) PRIMARY KEY,advertiser_user_id INT,title VARCHAR(255),status VARCHAR(20),messages JSON,context JSON);
- CREATE TABLE tiktok_influencer(influencer_id VARCHAR(128),influencer_email VARCHAR(254),contact_status VARCHAR(40),handover_mode VARCHAR(10));
+ CREATE TABLE tiktok_influencer(influencer_id VARCHAR(128),influencer_email VARCHAR(254),contact_status VARCHAR(40),handover_mode VARCHAR(10)) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
  INSERT INTO tiktok_influencer VALUES ('c1','creator@example.org','contactable','auto'),('c2','second@example.org','contactable','auto')`);
     await db(
       "INSERT INTO bin_referral_alias VALUES('creator@binfluencer.xyz','c1')",
