@@ -3,8 +3,6 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import {
-  offer,
-  instructions,
   confirm,
   introductionTarget,
 } from "../lib/referrals/program.js";
@@ -16,8 +14,6 @@ import pool, { queryTikTok as db } from "../lib/db/mysql-tiktok.js";
 assert.equal(confirm("Sounds good"), false);
 assert.equal(confirm("Confirm publish, but change the budget"), false);
 assert.equal(confirm("确认发布！"), true);
-assert.match(offer(false), /12 months/);
-assert.match(instructions(true), /不必转发首封/);
 assert.equal(
   introductionTarget("To: a@foo.test, b@foo.test\nCc: bin@binfluencer.xyz"),
   null,
@@ -56,20 +52,6 @@ if (process.argv.includes("--mysql")) {
     await db(
       "INSERT INTO bin_referral_alias VALUES('creator@binfluencer.xyz','c1')",
     );
-    const { applyBusinessProfileMailStep } =
-      await import("./process-influencer-email-events.js");
-    const decision = {
-      outboundEmails: [
-        { body: "Thanks!", businessProfileMailStep: "referral_instructions" },
-      ],
-    };
-    await applyBusinessProfileMailStep({
-      decision,
-      event: { body_text: "Interested", from_email: "creator@example.org" },
-      influencerId: "c1",
-      steps: [{ step: "referral_offer", deliveryStatus: "succeeded" }],
-    });
-    assert.match(decision.outboundEmails[0].body, /creator@binfluencer.xyz/);
     const sent = [];
     const deliver = () =>
       flush(

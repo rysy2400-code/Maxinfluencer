@@ -1,6 +1,7 @@
 import { handleReferral } from "../lib/referrals/mail.js";
 import { flush as flushReferrals } from "../lib/referrals/outbox.js";
-import { offersEnabled, offer, instructions } from "../lib/referrals/program.js";
+import { currentReferralPrompt, creatorReferralContext } from "../lib/referrals/creator-guidance.js";
+import { offersEnabled } from "../lib/referrals/program.js";
 import { applyQuoteBudget } from "../lib/execution/quote-budget-reply.js";
 import { setTimeout as delay } from "node:timers/promises";
 /**
@@ -1432,7 +1433,7 @@ async function loadBusinessProfileMailSteps(influencerId, eventId) {
         AND ((direction = 'influencer' AND event_type = 'email_inbound'
               AND (JSON_EXTRACT(payload, '$.businessMailboxResponse') IS NOT NULL
                 OR JSON_EXTRACT(payload, '$.businessMailboxDeclineReason') IS NOT NULL))
-          OR (direction = 'bin' AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.businessProfileMailStep')) IN ('profile_questions', 'mailbox_invite', 'decline_feedback', 'referral_offer', 'referral_instructions')
+          OR (direction = 'bin' AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.businessProfileMailStep')) IN ('profile_questions', 'mailbox_invite', 'decline_feedback', 'referral_offer', 'referral_instructions', 'referral_first_try')
         AND ((event_type = 'email_outbound' AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.status')) = 'succeeded')
           OR (event_type = 'draft_outbound' AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.status')) = 'approved_sent')
           OR (event_type = 'draft_outbound' AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.status')) = 'drafted'
@@ -1443,7 +1444,7 @@ async function loadBusinessProfileMailSteps(influencerId, eventId) {
   return rows;
 }
 
-export async function applyBusinessProfileMailStep({ decision, event, influencerId, steps, markdown, profile, referralEligible }) {
+export async function applyBusinessProfileMailStep({ decision, event, influencerId, steps, markdown, profile, referralEligible, alreadyIntroduced = false }) {
   const followup = decision.businessProfileFollowup || {};
   const hasStep = (step) => steps.some((entry) => entry.step === step);
   const inviteSent = steps.some((entry) =>
@@ -1464,10 +1465,14 @@ export async function applyBusinessProfileMailStep({ decision, event, influencer
     );
   }
 
+  const referral = creatorReferralContext(event, steps);
+  const canGuide = offersEnabled() && referral.offerSent && !followup.explicitDecline &&
+    !decision.profileDelta?.doNotContact && referral.audience !== "other_recipient";
   const allowed = {
     profile_questions: !hasStep("profile_questions"),
-    referral_instructions: offersEnabled() && steps.some(x=>x.step==="referral_offer" && ["succeeded","approved_sent"].includes(x.deliveryStatus)) && !followup.explicitDecline && !decision.profileDelta?.doNotContact,
-    referral_offer: offersEnabled() && referralEligible && !hasStep("referral_offer") &&
+    referral_instructions: canGuide,
+    referral_first_try: canGuide && referral.instructionsSent && !alreadyIntroduced && !referral.firstTryAlreadySuggested,
+    referral_offer: offersEnabled() && referral.audience !== "other_recipient" && referralEligible && !hasStep("referral_offer") &&
       !followup.explicitDecline && !decision.profileDelta?.doNotContact &&
       isBusinessMailboxProfileReady(profile?.saved ? profile.profileMarkdown : markdown),
     decline_feedback: inviteSent && followup.explicitDecline === true &&
@@ -1477,27 +1482,23 @@ export async function applyBusinessProfileMailStep({ decision, event, influencer
   const eligibleReply = influencerId && !isLikelyAutoReply(event.subject, event.body_text) &&
     Boolean(event.body_text?.trim()) && !decision.systemQuoteResponses?.length;
   const from = String(event.from_email || "").trim().toLowerCase();
-  const [alias] = allowed.referral_instructions && decision.outboundEmails.some(e => e?.businessProfileMailStep === "referral_instructions")
-    ? await queryTikTok("SELECT email FROM bin_referral_alias WHERE creator_id=?", [influencerId]) : [];
   const used = new Set();
   decision.outboundEmails = decision.outboundEmails.flatMap((email) => {
     if (!email) return [];
     const step = email.businessProfileMailStep;
     if (!step) return [email];
     const to = String(email.to || event.from_email || "").trim().toLowerCase();
-    if (!eligibleReply || !from || to !== from || used.has(step) || (step !== "referral_instructions" && isBodyEffectivelyEmpty(event.body_text))) return [];
-    used.add(step);
+    const followUp = step === "referral_instructions" || step === "referral_first_try";
+    const group = followUp || step === "referral_offer" ? "referral" : step;
+    if (!eligibleReply || !from || to !== from || used.has(group) ||
+        (!followUp && isBodyEffectivelyEmpty(event.body_text))) return [];
+    used.add(group);
     const body = String(email.body || email.bodyText || "");
-    if (Object.hasOwn(allowed, step) && allowed[step] && body.trim()) {
-      if (step === "referral_offer" || step === "referral_instructions") {
-        const zh = decision.outboundLanguage === "zh" || /[一-龥]/.test(event.body_text || "");
-        const note = step === "referral_offer" ? offer(zh) : instructions(zh,alias?.email);
-        const base = step === "referral_instructions" && !email.fallbackBody
-          ? (zh ? "谢谢你愿意了解！" : "Thanks for your interest!")
-          : String(email.fallbackBody || body).trim();
-        const signoff = base.match(/\n+(?:(?:Best(?: regards)?|Warmly|Regards|Cheers|Talk soon|Thanks(?: again)?|All the best|祝好)[,!！ ，]*\r?\n[\s\S]*|Bin(?:\s*\nBinfluencer[^\n]*)?)$/i);
-        return [{...email,body:[signoff ? base.slice(0,signoff.index) : base,note,signoff?.[0].trim() || "Bin"].filter(Boolean).join("\n\n")}];
-      }
+    // Never replace a missing or malformed reward with a canned pitch.
+    const terms = body.normalize("NFKC");
+    const validOffer = step !== "referral_offer" ||
+      (/(?:^|[^0-9.,])5\s*%/.test(terms) && /(?:^|\D)12(?!\d)/.test(terms));
+    if (Object.hasOwn(allowed, step) && allowed[step] && validOffer && body.trim()) {
       return [email];
     }
     const fallback = typeof email.fallbackBody === "string" ? email.fallbackBody.trim() : "";
@@ -1660,15 +1661,26 @@ async function processEvent(event) {
 
   const referralEligible = offersEnabled() && influencerRow?.contactStatus !== "do_not_contact" &&
     !businessProfileMailSteps.some(x => x.step === "referral_offer" || x.mailboxResponse === "declined");
+  const referral = creatorReferralContext(event, businessProfileMailSteps);
+  if (offersEnabled() && referral.offerSent && canonicalEventInfluencerId) {
+    const [history] = await queryTikTok(
+      `SELECT (SELECT email FROM bin_referral_alias WHERE creator_id=? LIMIT 1) AS aliasEmail,
+              EXISTS(SELECT 1 FROM bin_referral_thread WHERE creator_id=? AND origin='cc') AS introduced`,
+      [canonicalEventInfluencerId, canonicalEventInfluencerId]
+    );
+    referral.alias = history.aliasEmail || null;
+    referral.alreadyIntroduced = Boolean(Number(history.introduced));
+  }
   const payload = {
     referralEligible,
+    referral,
     influencerId: canonicalEventInfluencerId || null,
     email: {
       from: event.from_email,
       to: event.to_email,
       subject: event.subject,
       bodyText: event.body_text,
-      bodyEffectivelyEmpty: isBodyEffectivelyEmpty(event.body_text) && !businessProfileMailSteps.some(x=>x.step==="referral_offer"),
+      bodyEffectivelyEmpty: isBodyEffectivelyEmpty(event.body_text) && !referral.offerSent,
       likelyAutoReply: isLikelyAutoReply(event.subject, event.body_text),
       messageId: event.message_id,
       inReplyTo: event.in_reply_to,
@@ -1856,7 +1868,7 @@ ${influencerAgentBasePrompt}
         "to": "influencer@example.com",    // 可选，默认发给当前邮件的 from
         "subject": "Re: xxx",              // 可选，如不确定可以留空，由系统统一使用线程标题
         "body": "完整邮件正文（使用 outboundLanguage 指定的语言）",
-        "businessProfileMailStep": "profile_questions|referral_offer|referral_instructions|null",
+        "businessProfileMailStep": "profile_questions|referral_offer|referral_instructions|referral_first_try|null",
         "fallbackBody": "带以上步骤时，另给完整普通业务回信作兜底，省去对应步骤；无需普通回复则填 null",
         "inReplyTo": "原邮件的 Message-ID（可选，如果不填则默认回复当前这封邮件）",
         "reason": "简要说明为什么要发这封邮件"
@@ -1943,12 +1955,6 @@ ${influencerAgentBasePrompt}
 - profile_questions：首次实质回复后，一次补问未回答的核心资料：合作账号、至少一种内容形式及起步价、偏好品类、长期排除（可明确无/按项目判断）、通常交付周期、近期可接单窗口、常住国家。已有账号直接使用。YouTube 红人已知频道、账号或可确认频道归属的公开视频时，绝不重复问 YouTube 主页；可选问还有哪些平台接受合作。只问未知项，允许跳过。首次补问绝不索取收件人姓名、地址、电话或其他寄样信息。
 - 寄样信息属于商务资料，使用单独的主档 shippingInfo 字段。仅明确确认合作、进入实体商品寄样阶段后才询问。常住地使用 confirmedResidenceCountry，已有则不问。常住地、近期窗口都属于核心商务资料。
 - 禁止主动邀请转发代拟回复、授权 Gmail、添加通用邮箱或自行承诺收益。保留被动邮件助手。仅在对方明确要求时处理 Gmail 授权。
-- referral_offer：referralEligible=true，红人已提供账号及明确常规报价，本轮补充商务资料且不需追问时，标记一次。不要用于催进度、仅致谢、议价、拒绝或争议。此前已经邀请或拒绝则跳过。
-- referral_instructions：历史已发 referral_offer 且对方明确想了解推荐奖励或表示愿意推荐品牌时使用。笼统致谢、同意当前项目不算。对方拒绝则不再邀请。
-- 以上两种推荐步骤由系统发送固定说明。body 和 fallbackBody 都只写正常商务回信，不写推荐内容。如果仅需介绍推荐操作，body 写简短致谢，fallbackBody 留空。
-- 单独转发的品牌邀约仅为准备介绍文案，不得联系原发件人。红人单独转发并有推荐意愿，或对上一封单独邀请明确回复 yes，可以标记 referral_instructions。注意推荐奖励和项目佣金分开。禁止承诺自动付款。
-- 自动回复、仅确认收到、已要求停止联系、无合适机会、商单状态要求静默时，不生成这些步骤。邮件语言跟随红人。
-
 - updates 会被写入 tiktok_advertiser_agent_event，由后台 worker 落库；**stage 变更受状态机约束**，越权变更会被拦截，但报价/寄样/草稿/视频链接等字段仍可能写入。
 - activeExecutions 中 stage=pending_creator_confirmation 时，只能在红人明确接受、拒绝或提出新价格后填写 systemQuoteResponses。不要同时为同一 campaign 填 updates。
 - 填写 systemQuoteResponses 后不要再为该 campaign 生成 outboundEmails；系统会按最终状态发送下一步邮件，拒绝或新报价则无需自动回复。
@@ -2069,10 +2075,8 @@ ${CONTENT_BRIEF_PRE_APPROVAL_PROMPT_RULES}
   - 与既有固定条款冲突的，用 sectionOverrides 直接给出该条款的完整替换文本（含编号，如 "3.2 Payment Timing. ..."）；不冲突的新增内容用 additionalTerms。
   - 若只是红人单方面提出、广告主尚未确认，**禁止**填 contractUpdate。
 
-【推荐邀请的专属回复】
-若上一封是单独的推荐邀请，对方表示有兴趣、问如何介绍时，返回 referral_instructions，body 仅致谢，fallbackBody 为 null；不能声称已经发了其他邮件。不要追问本人的报价或重启合作。拒绝或仅致谢不发送推荐说明。仅涉及推荐时 updates 和 agentEvents 均为空。本规则优先于短回复规则。
-
 【正文为空 / 自动回复 / 非实质性回复】
+- 下面关于询价的规则只适用于本人接商单，品牌引荐意愿不适用。
 - 若 email.bodyText 为空、极短（少于 15 个有效字符）或明显是自动回复（subject/body 含 "Thank you for your email"、"We value your message"、"Out of office"、"Automatic reply"、"Auto-Reply" 等）：
   - **禁止**仅因「红人回复了邮件」就将 newStage 设为 quote_submitted，也**禁止**推断红人已接受报价或有意向合作。
   - 应返回 {"updates": []}，且通常不需要 outboundEmails（除非需礼貌确认已收到并等待正式回复）。
@@ -2080,6 +2084,8 @@ ${CONTENT_BRIEF_PRE_APPROVAL_PROMPT_RULES}
 - 只有 email.bodyText 中**明确**出现报价、提交草稿/视频链接等实质性内容时，才可推进 stage。
 - 红人**只说「有兴趣 / 愿意合作 / 想推进」但没有给出固定费或佣金**时，属于「价格未确认」：允许继续保持 pending_quote 并回信确认价格，**不得**推进到 quote_submitted（详见上方【报价阶段 · 与红人沟通的纪律】）。
 - 例外（重要）：正文虽短，但**明确表达了合作意愿或接受了邀约**（如 "I would love to!"、"Yes, I'm interested"、"Sounds good"）时，**不属于**自动回复/无实质内容：**必须**返回 outboundEmails 回信并追问固定费与佣金（价格未确认时 stage 保持 pending_quote）；**禁止**整封不回复、把红人晾在原地。
+
+${currentReferralPrompt(payload)}
 `;
 
   const userContent = `下面是一个红人的最新邮件和与该红人相关的所有 Campaign 执行状态，请根据邮件内容判断是否需要更新某些 Campaign 的 stage。\n\n输入数据（JSON）：\n${JSON.stringify(
@@ -2168,6 +2174,7 @@ ${CONTENT_BRIEF_PRE_APPROVAL_PROMPT_RULES}
       steps: businessProfileMailSteps,
       markdown: seedKnownPlatformProfiles(influencerRow?.businessProfileMarkdown, [influencerRow, ...platformIdentities].filter(Boolean)),
       profile: maintenance.profile, referralEligible,
+      alreadyIntroduced: referral.alreadyIntroduced,
     });
     const coverage = getBusinessProfileCoverage(
       maintenance.profile?.saved ? maintenance.profile.profileMarkdown : seededBusinessProfileMarkdown,
