@@ -1651,6 +1651,15 @@ function communicationQuoteTypeLabel(entry) {
       return "拒绝报价";
     case "reopen":
       return "撤销拒绝";
+    case "budget_closed":
+      return "合作结束";
+    case "counter_reply":
+      return "回复还价";
+    case "counter_declined":
+      return "拒绝还价";
+    case "counter_accepted":
+      return "接受还价";
+    case "option":
     case "quote_submitted":
       return "报价";
     default:
@@ -1697,7 +1706,9 @@ function communicationEntryHeadline(entry) {
     entry?.amount != null &&
     Number.isFinite(Number(entry.amount))
   ) {
-    parts.push(`${Number(entry.amount)} ${entry.currency || "USD"}`);
+    const equivalent = entry.amountUsd != null && entry.currency !== "USD"
+      ? `（约 ${entry.amountUsd} USD）` : "";
+    parts.push(`${Number(entry.amount)} ${entry.currency || "USD"}${equivalent}`);
   }
   return parts.join(" · ");
 }
@@ -1849,7 +1860,7 @@ function ExecutionProgressCommunicationSection({
               const statusLabel =
                 entry?.source === "special_request"
                   ? communicationSpecialStatusLabel(entry)
-                  : "";
+                  : entry?.automatic ? "Bin 自动还价" : "";
               const bodyText = entry?.text || null;
               const noteText =
                 entry?.source === "special_request" ? entry?.note || null : null;
