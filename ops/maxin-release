@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# Installed by an administrator. The forced SSH command fixes the role.
+set -euo pipefail
+umask 077
+role=$1
+case "$role" in
+  web)
+    units=(maxin-web)
+    timers=()
+    live=(maxin-web)
+    ;;
+  worker)
+    live=(maxin-prod-{health,shared,mail})
+    timers=(maxin-prod-{campaign,execution,import,outreach,replies,report,urgent})
+    units=("${live[@]}" "${timers[@]}")
+    ;;
+  *) exit 64 ;;
+esac
+root="$HOME/maxin-ci-$role"
+mkdir -p "$root"
+exec 9>"$root/lock"
+flock -w 10 9
+base=$(cat "$root/base")
+[[ $base =~ ^[a-f0-9]{40}$ ]]
+command=${SSH_ORIGINAL_COMMAND:-}
+if [[ $command == "base $role" ]]; then echo "$base"; exit; fi
+[[ $command =~ ^(check|publish)\ $role\ $base\ ([0-9a-f]{40})$ ]] || exit 64
+mode=${BASH_REMATCH[1]}
+sha=${BASH_REMATCH[2]}
+work=$(mktemp -d "$root/release.XXXXXXXX")
+keep=false
+probe=
+cleanup() {
+  if [[ -n $probe ]]; then kill "$probe" 2>/dev/null || true; fi
+  if [[ $keep == false ]]; then rm -rf -- "$work"; fi
+}
+trap cleanup EXIT
+gzip -dc >"$work/changes"
+declare -A dirs old
+current() { systemctl show "$1.service" -p WorkingDirectory --value; }
+health() {
+  for u in "${live[@]}"; do systemctl is-active --quiet "$u.service" || return 1; done
+  for u in "${timers[@]}"; do
+    systemctl is-enabled --quiet "$u.timer" && systemctl is-active --quiet "$u.timer" || return 1
+  done
+  if [[ $role == web ]]; then
+    systemctl is-active --quiet binfluencer-web && curl -fsS --max-time 10 http://127.0.0.1:3100/ -o /dev/null || return 1
+  fi
+}
+health
+advance() { echo "$sha" >"$root/base.new"; mv "$root/base.new" "$root/base"; }
+if [[ ! -s $work/changes ]]; then
+  if [[ $mode == publish ]]; then advance; fi
+  echo "$role healthy; no runtime changes"
+  exit
+fi
+for unit in "${units[@]}"; do
+  src=$(current "$unit")
+  [[ $src == "$HOME/"* && -f $src/.env.local && -d $src/node_modules ]]
+  old[$unit]=$src
+  if [[ -n ${dirs[$src]:-} ]]; then continue; fi
+  dest="$work/$unit"
+  dirs[$src]=$dest
+  mkdir "$dest"
+  rsync -a --exclude=/.next --exclude=/node_modules --exclude=/storage --exclude=/data --exclude=/.git "$src/" "$dest/"
+  cd "$dest"
+  git apply --whitespace=nowarn --include='app/*' --include='lib/*' --include='public/*' --include='scripts/*' \
+    --include=package.json --include=package-lock.json --include=next.config.mjs "$work/changes"
+  for name in storage data; do
+    if [[ -d $src/$name ]]; then ln -s "$(realpath "$src/$name")" "$name"; fi
+  done
+  if ! cmp -s package-lock.json "$src/package-lock.json" || ! cmp -s package.json "$src/package.json"; then
+    npm ci --no-audit --no-fund
+  else
+    ln -s "$(realpath "$src/node_modules")" node_modules
+  fi
+  if [[ $role == worker ]]; then
+    for service in "${units[@]}"; do
+      [[ $(current "$service") == "$src" ]] || continue
+      entry=$(systemctl show "$service" -p ExecStart --value |grep -oEm1 'scripts/[A-Za-z0-9_-]+\.m?js' |head -1)
+      node --experimental-default-type=module --check "$entry"
+    done
+  fi
+done
+webcheck() {
+  local url="http://127.0.0.1:$1" status
+  curl --retry 12 --retry-delay 1 --retry-connrefused -fsS --max-time 8 "$url/" -o /dev/null || return 1
+  status=$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' -X PATCH -H 'Content-Type: application/json' -d '{}' "$url/api/campaigns/test/execution") || return 1
+  [[ $status == 401 ]]
+}
+if [[ $role == web ]]; then
+  nice -n 10 env NODE_OPTIONS=--max-old-space-size=1450 npm run build
+  node node_modules/next/dist/bin/next start -H 127.0.0.1 -p 39055 &
+  probe=$!
+  webcheck 39055
+  kill -0 "$probe"
+  kill "$probe"; wait "$probe" || true; probe=
+  cp -rn "$src/.next/static/." .next/static/
+fi
+if [[ $mode == check ]]; then echo "$role staged OK"; exit; fi
+conf() { echo "/etc/systemd/system/$1.service.d/zz-maxin-ci.conf"; }
+for unit in "${units[@]}"; do
+  [[ $(current "$unit") == "${old[$unit]}" ]]
+  if sudo -n test -f "$(conf "$unit")"; then sudo -n cat "$(conf "$unit")" >"$work/$unit.previous"; fi
+done
+rollback() {
+  trap - ERR HUP INT TERM
+  set +e
+  for unit in "${units[@]}"; do
+    if [[ -f $work/$unit.previous ]]; then
+      sudo -n tee "$(conf "$unit")" <"$work/$unit.previous" >/dev/null
+    else
+      sudo -n rm -f "$(conf "$unit")"
+    fi
+  done
+  sudo -n systemctl daemon-reload
+  sudo -n systemctl restart "${live[@]}"
+  echo "Rollback requested for $role" >&2
+  exit 1
+}
+keep=true
+trap rollback ERR HUP INT TERM
+for unit in "${units[@]}"; do
+  sudo -n mkdir -p "$(dirname "$(conf "$unit")")"
+  printf '[Service]\nWorkingDirectory=%s\n' "${dirs[${old[$unit]}]}" |sudo -n tee "$(conf "$unit")" >/dev/null
+done
+sudo -n systemctl daemon-reload
+sudo -n systemctl restart "${live[@]}"
+for unit in "${units[@]}"; do [[ $(current "$unit") == "${dirs[${old[$unit]}]}" ]]; done
+if [[ $role == web ]]; then webcheck 3000; fi
+sleep 4
+health
+advance
+trap - ERR HUP INT TERM
+echo "Published $role $sha"
