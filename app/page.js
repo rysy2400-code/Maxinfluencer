@@ -10345,9 +10345,7 @@ export default function HomePage() {
                       ? partitionAnalyzedCandidates(currentItems)
                       : { recommendedItems: [], notRecommendedItems: [] };
                   const { pendingReviewItems, overBudgetItems, countryItems, rejectedItems } =
-                    currentStage.key === "pendingPrice"
-                      ? partitionPendingPriceItems(currentItems)
-                      : { pendingReviewItems: [], overBudgetItems: [], countryItems: [], rejectedItems: [] };
+                    partitionPendingPriceItems(cols.pendingPrice || []);
                   const pendingShippingAddressItems =
                     currentStage.key === "pendingSample"
                       ? cols.pendingShippingAddress || []
@@ -10387,18 +10385,17 @@ export default function HomePage() {
                       ? analyzedCandidatesTotal ?? currentItems.length
                       : executionStatus?.totalByStage?.[currentStage.key] ?? currentItems.length;
                   const visibleExecutionItems = activeExecutionItems;
-                  const countryCounts = executionStatus?.page?.nextCursorByStage?.pendingPrice ? executionStatus.countryCounts : null;
-                  const missingCount = countryCounts?.missing ?? countryItems.filter(i => i.countryReview === "missing").length;
-                  const mismatchCount = countryCounts?.mismatch ?? countryItems.filter(i => i.countryReview === "mismatch").length;
-                  const pendingPricePendingTotal =
-                    Math.max(0, (executionStatus?.totalByStage?.pendingPricePending ?? currentItems.filter(i => i.stage === "quote_submitted" && !i.budgetReview?.overBudget).length)
-                      - (countryCounts?.pending ?? countryItems.filter(i => i.stage === "quote_submitted" && !i.budgetReview?.overBudget).length));
+                  const totals = executionStatus?.totalByStage;
+                  const missingCount = totals?.pendingPriceMissing ?? countryItems.filter(i => i.countryReview === "missing").length;
+                  const mismatchCount = totals?.pendingPriceMismatch ?? countryItems.filter(i => i.countryReview === "mismatch").length;
+                  const pendingPricePendingTotal = totals?.pendingPricePending ??
+                    pendingReviewItems.filter(i => i.stage === "quote_submitted").length;
                   const pendingPriceRejectedTotal =
                     executionStatus?.totalByStage?.pendingPriceRejected ?? rejectedItems.length;
                   const pendingPriceSubTabs = [
                     { key: "pending", label: "待审核", count: pendingPricePendingTotal },
                     { key: "country", label: "国家不符", count: missingCount + mismatchCount },
-                    { key: "overBudget", label: "超预算", count: Math.max(0, (executionStatus?.totalByStage?.pendingPriceOverBudget ?? currentItems.filter(i => i.budgetReview?.overBudget).length) - (countryCounts?.overBudget ?? countryItems.filter(i => i.stage === "quote_submitted" && i.budgetReview?.overBudget).length)) },
+                    { key: "overBudget", label: "超预算", count: totals?.pendingPriceOverBudget ?? overBudgetItems.length },
                     ...(pendingPriceRejectedTotal > 0
                       ? [{ key: "rejected", label: "已拒绝", count: pendingPriceRejectedTotal }]
                       : []),
