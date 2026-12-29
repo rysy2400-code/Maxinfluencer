@@ -1453,10 +1453,9 @@ function ExecutionProgressLastReplyTime({ at }) {
 
 /**
  * 执行进度卡片数据行：
- *   账号国家 · 居住国家 · 语言
+ *   账号国家 · 语言 · 常住国家 · 受众国家 · 受众语言
  *   粉丝 · 播放(平均数) · 播放(中位数) · GMV
  *   点赞率 · 评论率 · 高质量互动评论 · 购买意愿互动评论   （待审核价格）
- *   受众语言                                             （待审核价格）
  */
 function ExecutionProgressMetricsLine({ item, commentAnalysis = null, showCommentMetrics = false }) {
   const accountCountryRaw = resolveAccountCountry(item);
@@ -1491,32 +1490,31 @@ function ExecutionProgressMetricsLine({ item, commentAnalysis = null, showCommen
   return (
     <>
       <div style={{ fontSize: 11, color: "#6B7280" }}>
-        账号国家 {accountCountry} · 常住国家 {residenceCountry} · 语言 {language}
-        {showCommentMetrics && <div>
-          受众国家 {item.audienceInfo?.countries?.map(row =>
-            (formatCountryForDisplay(row.country) || row.country) + (row.percent == null ? "" : " " + row.percent + "%")
-          ).join("、") || "—"} · {{matched:"国家匹配", missing:"待补充国家信息", mismatch:"国家不匹配", unrestricted:"未限定国家"}[item.countryReview]}
-          {item.audienceInfo?.screenshotId && <a style={{ marginLeft: 6 }} target="_blank" rel="noreferrer"
-            href={`/api/influencers/inbound-attachments/${encodeURIComponent(item.audienceInfo.screenshotId)}`}>
-            受众截图{item.audienceInfo.extractionStatus === "unreadable" ? "（未识别）" : ""}
-          </a>}
-        </div>}
+        账号国家 {accountCountry} · 语言 {language} · 常住国家 {residenceCountry}
+        {showCommentMetrics && (
+          <>
+            {" · 受众国家 "}{item.audienceInfo?.countries?.map(row =>
+              (formatCountryForDisplay(row.country) || row.country) + (row.percent == null ? "" : " " + row.percent + "%")
+            ).join("、") || "—"} · 受众语言 {audienceLanguage || "—"}
+            {item.audienceInfo?.screenshotId && (
+              <a style={{ marginLeft: 6 }} target="_blank" rel="noreferrer"
+                href={`/api/influencers/inbound-attachments/${encodeURIComponent(item.audienceInfo.screenshotId)}`}>
+                受众截图{item.audienceInfo.extractionStatus === "unreadable" ? "（未识别）" : ""}
+              </a>
+            )}
+          </>
+        )}
       </div>
       <div style={{ fontSize: 11, color: "#6B7280" }}>
         粉丝 {followers} · 播放(平均数) {views} · 播放(中位数) {medianViews} · GMV {gmv}
       </div>
-      {showCommentMetrics ? (
-        <>
-          <div style={{ fontSize: 11, color: "#6B7280" }}>
-            点赞率 {likeRate} · 评论率 {commentRate} · 高质量评论{" "}
-            {formatPercent(commentAnalysis?.qualityCommentRatio)} · 购买意愿评论{" "}
-            {formatPercent(commentAnalysis?.purchaseIntentRatio)}
-          </div>
-          <div style={{ fontSize: 11, color: "#6B7280" }}>
-            受众语言 {audienceLanguage || "—"}
-          </div>
-        </>
-      ) : null}
+      {showCommentMetrics && (
+        <div style={{ fontSize: 11, color: "#6B7280" }}>
+          点赞率 {likeRate} · 评论率 {commentRate} · 高质量评论{" "}
+          {formatPercent(commentAnalysis?.qualityCommentRatio)} · 购买意愿评论{" "}
+          {formatPercent(commentAnalysis?.purchaseIntentRatio)}
+        </div>
+      )}
     </>
   );
 }
@@ -2123,7 +2121,7 @@ function ExecutionProgressCollapsibleRow({
 }) {
   const display = executionProgressCollapsibleText(text);
   const isDash = display === "—";
-  const canToggle = !isDash && String(display).trim().length > showExpandThreshold;
+  const canToggle = typeof onToggle === "function" && !isDash && String(display).trim().length > showExpandThreshold;
   const showMd = Boolean(expanded && useMarkdown && !isDash);
 
   return (
@@ -2570,8 +2568,6 @@ function ExecutionProgressRow({
   const [scriptContentExpanded, setScriptContentExpanded] = React.useState(false);
   const [communicationExpanded, setCommunicationExpanded] = React.useState(false);
   const [contactProfileExpanded, setContactProfileExpanded] = React.useState(false);
-  const [contactReasonExpanded, setContactReasonExpanded] = React.useState(true);
-  const [pendingReasonExpanded, setPendingReasonExpanded] = React.useState(true);
   const [commentAnalysisExpanded, setCommentAnalysisExpanded] = React.useState(true);
   const [counterAmount, setCounterAmount] = React.useState("");
   const [counterCurrency, setCounterCurrency] = React.useState("USD");
@@ -2837,8 +2833,7 @@ function ExecutionProgressRow({
         <ExecutionProgressCollapsibleRow
           label="推荐理由"
           text={recommendReason || "—"}
-          expanded={contactReasonExpanded}
-          onToggle={setContactReasonExpanded}
+          expanded
           useMarkdown
         />
       </div>
@@ -3243,8 +3238,7 @@ function ExecutionProgressRow({
           <ExecutionProgressCollapsibleRow
             label="推荐理由"
             text={recommendReason || "—"}
-            expanded={contactReasonExpanded}
-            onToggle={setContactReasonExpanded}
+            expanded
             useMarkdown
           />
         </>
@@ -3262,8 +3256,7 @@ function ExecutionProgressRow({
           <ExecutionProgressCollapsibleRow
             label="推荐理由"
             text={recommendReason || "—"}
-            expanded={pendingReasonExpanded}
-            onToggle={setPendingReasonExpanded}
+            expanded
             useMarkdown
           />
           {commentAnalysis?.analysisSummary ? (
@@ -10404,7 +10397,7 @@ export default function HomePage() {
                     executionStatus?.totalByStage?.pendingPriceRejected ?? rejectedItems.length;
                   const pendingPriceSubTabs = [
                     { key: "pending", label: "待审核", count: pendingPricePendingTotal },
-                    { key: "country", label: "国家不符合", count: missingCount + mismatchCount },
+                    { key: "country", label: "国家不符", count: missingCount + mismatchCount },
                     { key: "overBudget", label: "超预算", count: Math.max(0, (executionStatus?.totalByStage?.pendingPriceOverBudget ?? currentItems.filter(i => i.budgetReview?.overBudget).length) - (countryCounts?.overBudget ?? countryItems.filter(i => i.stage === "quote_submitted" && i.budgetReview?.overBudget).length)) },
                     ...(pendingPriceRejectedTotal > 0
                       ? [{ key: "rejected", label: "已拒绝", count: pendingPriceRejectedTotal }]
@@ -11004,8 +10997,8 @@ export default function HomePage() {
                                   <>
                                     {activePendingPriceSubTab === "country" && (
                                       <ExecutionProgressSubTabs activeKey={countryTab} onChange={setCountryTab} tabs={[
-                                        { key: "missing", label: "待补充国家信息", count: missingCount },
-                                        { key: "mismatch", label: "国家不匹配", count: mismatchCount }
+                                        { key: "missing", label: "国家待补充", count: missingCount },
+                                        { key: "mismatch", label: "国家不符", count: mismatchCount }
                                       ]} />
                                     )}
                                     {activePendingPriceSubTab !== "rejected" ? (
