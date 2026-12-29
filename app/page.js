@@ -2551,7 +2551,7 @@ function ExecutionProgressRow({
   item,
   needSample,
   unreadCount = 0,
-  execPatchingId,
+  busy,
   patchExecution,
   precheckApproveQuote,
   executionUsernameSet,
@@ -2582,7 +2582,7 @@ function ExecutionProgressRow({
   }, [item.id]);
   const platform = resolveInfluencerPlatform(item);
   const profileUrl = buildInfluencerProfileUrl(item);
-  const busy = execPatchingId === username;
+
   const rawQuoteOptions = Array.isArray(item.quoteOptions)
     ? item.quoteOptions.filter(
         (option) =>
@@ -3456,20 +3456,8 @@ function ExecutionProgressRow({
                 </button>
                 <button
                   type="button"
-                  disabled={busy}
-                  onClick={() => {
-                    const r = window.prompt("拒绝原因（必填，最多 2000 字）");
-                    if (r == null) return;
-                    const t = r.trim();
-                    if (!t) {
-                      window.alert("请填写拒绝原因");
-                      return;
-                    }
-                    if (!window.confirm("确认拒绝与该红人合作？")) return;
-                    patchExecution("rejectQuote", username, {
-                      rejectReason: t.slice(0, 2000),
-                    });
-                  }}
+                  disabled={busy || approvePrechecking}
+                  onClick={() => patchExecution("rejectQuote", username)}
                   style={{
                     padding: "4px 12px",
                     borderRadius: 8,
@@ -3755,7 +3743,8 @@ export default function HomePage() {
   const [executionError, setExecutionError] = useState(null);
   const [executionConfig, setExecutionConfig] = useState(null); // 执行阶段右侧「工作笔记」用到的执行节奏 & 汇报配置
   const [executionConfigError, setExecutionConfigError] = useState(null);
-  const [execPatchingId, setExecPatchingId] = useState(null); // 执行进度 PATCH 中的红人 id
+  const executionRequests = useRef(new Set());
+  const [patchingIds, setPatchingIds] = useState(() => new Set());
   const [executionExportingStage, setExecutionExportingStage] = useState(null); // 正在导出的执行阶段 key
   const [keywordWorkNotes, setKeywordWorkNotes] = useState([]); // 执行阶段关键词任务简版工作笔记
   const [activeExecutionStage, setActiveExecutionStage] = useState("contacted"); // 执行进度当前选中的阶段
@@ -6560,7 +6549,10 @@ export default function HomePage() {
     async (action, influencerId, payload = {}) => {
       const cid = resolvedCampaignId;
       if (!cid) return;
-      setExecPatchingId(influencerId);
+      const pending = executionRequests.current;
+      if (pending.has(influencerId)) return { ok: false };
+      pending.add(influencerId);
+      setPatchingIds(new Set(pending));
       try {
         const submit = async (body) => {
           const res = await fetch(`/api/campaigns/${cid}/execution`, {
@@ -6633,7 +6625,7 @@ export default function HomePage() {
             ...(action === "rejectQuote"
               ? {
                   quoteRejectedAt: new Date().toISOString(),
-                  rejectReason: payload.rejectReason,
+                  rejectReason: null,
                 }
               : {}),
             ...(data.flatFeeUsd != null ? { flatFeeUsd: data.flatFeeUsd } : {}),
@@ -6700,26 +6692,24 @@ export default function HomePage() {
                 Number(totalByStage.pendingSampleReady || 0) + 1;
             }
           }
-          if (action === "rejectQuote") {
-            totalByStage.pendingPricePending = Math.max(
+          const reviewCountKey = currentRow.budgetReview?.overBudget
+            ? "pendingPriceOverBudget"
+            : "pendingPricePending";
+          if (action === "rejectQuote" || action === "approveQuote") {
+            totalByStage[reviewCountKey] = Math.max(
               0,
-              Number(totalByStage.pendingPricePending || 0) - 1
+              Number(totalByStage[reviewCountKey] || 0) - 1
             );
-            totalByStage.pendingPriceRejected =
-              Number(totalByStage.pendingPriceRejected || 0) + 1;
-          } else if (action === "approveQuote") {
-            totalByStage.pendingPricePending = Math.max(
-              0,
-              Number(totalByStage.pendingPricePending || 0) - 1
-            );
+            if (action === "rejectQuote") {
+              totalByStage.pendingPriceRejected =
+                Number(totalByStage.pendingPriceRejected || 0) + 1;
+            }
           } else if (action === "reopenQuote") {
-            // 撤销拒绝：卡片留在「待审核价格」列内，但要从「已拒绝」回到「待审核」
             totalByStage.pendingPriceRejected = Math.max(
               0,
               Number(totalByStage.pendingPriceRejected || 0) - 1
             );
-            totalByStage.pendingPricePending =
-              Number(totalByStage.pendingPricePending || 0) + 1;
+            totalByStage[reviewCountKey] = Number(totalByStage[reviewCountKey] || 0) + 1;
           }
           // 卡片操作后不再整列重取：优先用 PATCH 一并返回的权威计数，缺失时退回本地乐观计数
           const authoritativeTotalByStage =
@@ -6751,7 +6741,8 @@ export default function HomePage() {
         alert(err.message || "更新失败");
         return { ok: false, error: err.message || "更新失败" };
       } finally {
-        setExecPatchingId(null);
+        pending.delete(influencerId);
+        setPatchingIds(new Set(pending));
       }
     },
     [
@@ -10814,6 +10805,7 @@ export default function HomePage() {
                               <div
                                 ref={executionProgressListRef}
                                 style={{
+                                  overflowAnchor: "none",
                                   flex: 1,
                                   minHeight: 0,
                                   overflowY: "auto",
@@ -10884,7 +10876,7 @@ export default function HomePage() {
                                             stageKey="analyzed"
                                             item={item}
                                             needSample={needSampleFlag}
-                                            execPatchingId={execPatchingId}
+                                            busy={patchingIds.has(item.id)}
                                             patchExecution={patchExecution}
                                             precheckApproveQuote={precheckApproveQuote}
                                             executionUsernameSet={executionUsernameSet}
@@ -10909,7 +10901,7 @@ export default function HomePage() {
                                           stageKey="analyzed"
                                           item={item}
                                           needSample={needSampleFlag}
-                                          execPatchingId={execPatchingId}
+                                          busy={patchingIds.has(item.id)}
                                           patchExecution={patchExecution}
                                           executionUsernameSet={executionUsernameSet}
                                           highlightUsername={highlightExecutionUsername}
@@ -10940,7 +10932,7 @@ export default function HomePage() {
                                           stageKey="analyzed"
                                           item={item}
                                           needSample={needSampleFlag}
-                                          execPatchingId={execPatchingId}
+                                          busy={patchingIds.has(item.id)}
                                           patchExecution={patchExecution}
                                           precheckApproveQuote={precheckApproveQuote}
                                           executionUsernameSet={executionUsernameSet}
@@ -11005,7 +10997,7 @@ export default function HomePage() {
                                             stageKey="pendingPrice"
                                             item={item}
                                             needSample={needSampleFlag}
-                                            execPatchingId={execPatchingId}
+                                            busy={patchingIds.has(item.id)}
                                             patchExecution={patchExecution}
                                             precheckApproveQuote={precheckApproveQuote}
                                             executionUsernameSet={executionUsernameSet}
@@ -11027,7 +11019,7 @@ export default function HomePage() {
                                           stageKey="pendingPrice"
                                           item={item}
                                           needSample={needSampleFlag}
-                                          execPatchingId={execPatchingId}
+                                          busy={patchingIds.has(item.id)}
                                           patchExecution={patchExecution}
                                           executionUsernameSet={executionUsernameSet}
                                           highlightUsername={highlightExecutionUsername}
@@ -11054,7 +11046,7 @@ export default function HomePage() {
                                         }
                                         item={item}
                                         needSample={needSampleFlag}
-                                        execPatchingId={execPatchingId}
+                                        busy={patchingIds.has(item.id)}
                                         patchExecution={patchExecution}
                                         executionUsernameSet={executionUsernameSet}
                                         highlightUsername={highlightExecutionUsername}
@@ -11075,7 +11067,7 @@ export default function HomePage() {
                                         stageKey="pendingDraft"
                                         item={item}
                                         needSample={needSampleFlag}
-                                        execPatchingId={execPatchingId}
+                                        busy={patchingIds.has(item.id)}
                                         patchExecution={patchExecution}
                                         executionUsernameSet={executionUsernameSet}
                                         highlightUsername={highlightExecutionUsername}
@@ -11091,7 +11083,7 @@ export default function HomePage() {
                                       stageKey={currentStage.key}
                                       item={item}
                                       needSample={needSampleFlag}
-                                      execPatchingId={execPatchingId}
+                                      busy={patchingIds.has(item.id)}
                                       patchExecution={patchExecution}
                                       executionUsernameSet={executionUsernameSet}
                                       highlightUsername={highlightExecutionUsername}

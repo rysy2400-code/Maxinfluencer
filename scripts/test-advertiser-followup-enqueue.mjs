@@ -151,6 +151,17 @@ async function main() {
   const campaign = await getCampaignById(campaignId);
   const executionRow = await getExecutionRow(campaignId, influencerId);
 
+  for (const quote_origin of ["manual", "commerce_profile_estimate"]) {
+    const rejection = await enqueueAdvertiserExecutionFollowup({
+      campaignId,
+      influencerId,
+      action: "rejectQuote",
+      campaign,
+      executionRow: { ...executionRow, quote_origin },
+    });
+    assert(rejection === null, `${quote_origin} 拒绝报价不创建跟进事件`);
+  }
+
   const eventId = await enqueueAdvertiserExecutionFollowup({
     campaignId,
     influencerId,

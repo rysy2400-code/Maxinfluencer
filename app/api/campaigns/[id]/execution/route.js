@@ -356,24 +356,24 @@ export async function PATCH(req, { params }) {
         });
       }
       case "rejectQuote": {
-        const rejectReason = String(payload.rejectReason || "").trim();
-        if (!rejectReason) {
+        const row = await getExecutionRow(campaignId, influencerId);
+        if (row?.stage !== "quote_submitted") {
           return NextResponse.json(
-            { success: false, error: "请填写拒绝原因 rejectReason" },
-            { status: 400 }
+            { success: false, error: "该报价已不在待审核状态" },
+            { status: 409 }
           );
         }
-        const row = await getExecutionRow(campaignId, influencerId);
+        expectedQuoteRow = row;
         stage = "quote_rejected";
         lastEvent = {
           quoteRejectedAt: new Date().toISOString(),
-          rejectReason: rejectReason.slice(0, 2000),
+          rejectReason: null,
         };
         quoteAppend = {
           role: "advertiser",
           amount: null,
           currency: row?.currency || "USD",
-          reason: rejectReason.slice(0, 2000),
+          updateFlatFee: false,
           type: "quote_rejected",
           source: "advertiser_portal",
         };
@@ -581,6 +581,13 @@ export async function PATCH(req, { params }) {
       expectedQuoteRow,
     });
 
+    if (action === "rejectQuote" && !updateResult?.quoteEntry) {
+      return NextResponse.json(
+        { success: false, error: "报价已变更，请刷新后重新审核" },
+        { status: 409 }
+      );
+    }
+
     if (action === "submitQuote" && !updateResult?.quoteEntry) {
       return NextResponse.json(
         { success: false, error: "报价记录已更新，请刷新后重新确认还价" },
@@ -592,11 +599,8 @@ export async function PATCH(req, { params }) {
     const countsPromise = loadCountsForResponse(campaignId);
 
     try {
-      const executionRow = await getExecutionRow(campaignId, influencerId);
-      const silentSystemQuoteRejection =
-        action === "rejectQuote" &&
-        executionRow?.quote_origin === "commerce_profile_estimate";
-      if (!silentSystemQuoteRejection) {
+      if (action !== "rejectQuote") {
+        const executionRow = await getExecutionRow(campaignId, influencerId);
         const campaign = await getCampaignCoreById(campaignId);
         await enqueueAdvertiserExecutionFollowup({
           campaignId,
