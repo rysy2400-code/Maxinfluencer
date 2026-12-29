@@ -39,17 +39,17 @@ assert.equal(
     influencer: {},
     executionSnapshot: { residenceCountry: "GB" },
   }),
-  false,
-  "快照里已有居住国家 → 不再问"
+  true,
+  "快照里已有居住国家 → 首邀仍确认"
 );
 assert.equal(
   shouldAskCountryInOutreach({ influencer: { residenceCountry: "JP" }, executionSnapshot: {} }),
-  false,
-  "主档已有居住国家（含跨 campaign 历史回复）→ 不再问"
+  true,
+  "主档已有居住国家（含跨 campaign 历史回复）→ 首邀仍确认"
 );
 assert.equal(
   shouldAskCountryInOutreach({ influencer: { residence_country: "JP" }, executionSnapshot: {} }),
-  false,
+  true,
   "下划线字段同样生效"
 );
 assert.equal(
@@ -154,13 +154,13 @@ assert.equal(
 assert.equal(resolveSnapshotCountry({ videoPublishCountry: "US" }), "US");
 assert.equal(resolveSnapshotCountry({}), null);
 
-// 已有本人确认常住地时不再追问国家
+// 首邀也确认历史常住地
 assert.equal(
   shouldAskCountryInOutreach({
     influencer: { residence_country: "JP" },
     executionSnapshot: {},
   }),
-  false
+  true
 );
 
 console.log("country reply sync tests passed");

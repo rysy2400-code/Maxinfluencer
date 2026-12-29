@@ -68,7 +68,7 @@ import {
 } from "../lib/influencer/campaign-country-codes.js";
 import { languageDisplayName } from "../lib/influencer/country-primary-language.js";
 import { formatLanguageMix, formatPercent } from "../lib/influencer/display-labels.js";
-import { partitionPendingPriceItems } from "../lib/execution/pending-price-items.js";
+import { needsCountryReview, partitionPendingPriceItems } from "../lib/execution/pending-price-items.js";
 import { formatUsdAmount } from "../lib/billing/balance-messages.js";
 import { resolveLatestInfluencerQuote } from "../lib/execution/quote-resolution.js";
 import {
@@ -1491,7 +1491,16 @@ function ExecutionProgressMetricsLine({ item, commentAnalysis = null, showCommen
   return (
     <>
       <div style={{ fontSize: 11, color: "#6B7280" }}>
-        账号国家 {accountCountry} · 居住国家 {residenceCountry} · 语言 {language}
+        账号国家 {accountCountry} · 常住国家 {residenceCountry} · 语言 {language}
+        {showCommentMetrics && <div>
+          受众国家 {item.audienceInfo?.countries?.map(row =>
+            (formatCountryForDisplay(row.country) || row.country) + (row.percent == null ? "" : " " + row.percent + "%")
+          ).join("、") || "—"} · {{matched:"国家匹配", missing:"待补充国家信息", mismatch:"国家不匹配", unrestricted:"未限定国家"}[item.countryReview]}
+          {item.audienceInfo?.screenshotId && <a style={{ marginLeft: 6 }} target="_blank" rel="noreferrer"
+            href={`/api/influencers/inbound-attachments/${encodeURIComponent(item.audienceInfo.screenshotId)}`}>
+            受众截图{item.audienceInfo.extractionStatus === "unreadable" ? "（未识别）" : ""}
+          </a>}
+        </div>}
       </div>
       <div style={{ fontSize: 11, color: "#6B7280" }}>
         粉丝 {followers} · 播放(平均数) {views} · 播放(中位数) {medianViews} · GMV {gmv}
@@ -2861,7 +2870,7 @@ function ExecutionProgressRow({
   const latestQuote = quoteNegotiation[quoteNegotiation.length - 1];
   const manualPending = latestQuote?.role === "advertiser" && latestQuote?.type === "counter";
   const waitingForInfluencerReply = manualPending || item.budgetReview?.status === "counter";
-  const canApproveReject = item.stage === "quote_submitted";
+  const canApproveReject = item.stage === "quote_submitted" && !needsCountryReview(item);
   const canReopenRejected = item.stage === "quote_rejected";
 
   const renderQuoteOptionsTable = () => {
@@ -3749,6 +3758,7 @@ export default function HomePage() {
   const [keywordWorkNotes, setKeywordWorkNotes] = useState([]); // 执行阶段关键词任务简版工作笔记
   const [activeExecutionStage, setActiveExecutionStage] = useState("contacted"); // 执行进度当前选中的阶段
   const [activeAnalyzedSubTab, setActiveAnalyzedSubTab] = useState("recommended"); // 已分析子 Tab
+  const [countryTab, setCountryTab] = useState("missing");
   const [activePendingPriceSubTab, setActivePendingPriceSubTab] = useState("pending"); // 待审核价格子 Tab
   const [activePendingSampleSubTab, setActivePendingSampleSubTab] = useState("confirmInfo"); // 待寄样品子 Tab
   const [activePendingDraftSubTab, setActivePendingDraftSubTab] = useState("script"); // 待审核草稿子 Tab：script=待审核脚本 / video=待审核视频
@@ -4469,7 +4479,8 @@ export default function HomePage() {
             setActivePendingSampleSubTab("ready");
           } else if (execColumn === "pendingPrice") {
             const row = (d1.columns.pendingPrice || []).find((r) => r?.id === handle);
-            const subtab = row?.stage === "quote_rejected" ? "rejected" : row?.budgetReview?.overBudget ? "overBudget" : "pending";
+            const subtab = row?.stage === "quote_rejected" ? "rejected" : needsCountryReview(row) ? "country" : row?.budgetReview?.overBudget ? "overBudget" : "pending";
+            if (subtab === "country") setCountryTab(row.countryReview);
             executionLocateSubtabRef.current = { stage: "pendingPrice", subtab };
             setActivePendingPriceSubTab(subtab);
           } else if (execColumn === "pendingDraft") {
@@ -4591,7 +4602,8 @@ export default function HomePage() {
             setActivePendingSampleSubTab("ready");
           } else if (key === "pendingPrice") {
             const row = (cols.pendingPrice || []).find((r) => r?.id === handle);
-            const subtab = row?.stage === "quote_rejected" ? "rejected" : row?.budgetReview?.overBudget ? "overBudget" : "pending";
+            const subtab = row?.stage === "quote_rejected" ? "rejected" : needsCountryReview(row) ? "country" : row?.budgetReview?.overBudget ? "overBudget" : "pending";
+            if (subtab === "country") setCountryTab(row.countryReview);
             executionLocateSubtabRef.current = { stage: "pendingPrice", subtab };
             setActivePendingPriceSubTab(subtab);
           } else if (key === "pendingDraft" || key === "pendingDraftScript" || key === "pendingDraftVideo") {
@@ -10339,10 +10351,10 @@ export default function HomePage() {
                     currentStage.key === "analyzed"
                       ? partitionAnalyzedCandidates(currentItems)
                       : { recommendedItems: [], notRecommendedItems: [] };
-                  const { pendingReviewItems, overBudgetItems, rejectedItems } =
+                  const { pendingReviewItems, overBudgetItems, countryItems, rejectedItems } =
                     currentStage.key === "pendingPrice"
                       ? partitionPendingPriceItems(currentItems)
-                      : { pendingReviewItems: [], overBudgetItems: [], rejectedItems: [] };
+                      : { pendingReviewItems: [], overBudgetItems: [], countryItems: [], rejectedItems: [] };
                   const pendingShippingAddressItems =
                     currentStage.key === "pendingSample"
                       ? cols.pendingShippingAddress || []
@@ -10366,6 +10378,7 @@ export default function HomePage() {
                     currentStage.key === "pendingPrice"
                       ? activePendingPriceSubTab === "pending"
                         ? pendingReviewItems
+                        : activePendingPriceSubTab === "country" ? countryItems.filter(item => item.countryReview === countryTab)
                         : activePendingPriceSubTab === "overBudget" ? overBudgetItems : rejectedItems
                       : currentStage.key === "pendingSample"
                         ? activePendingSampleSubTab === "confirmInfo"
@@ -10381,13 +10394,18 @@ export default function HomePage() {
                       ? analyzedCandidatesTotal ?? currentItems.length
                       : executionStatus?.totalByStage?.[currentStage.key] ?? currentItems.length;
                   const visibleExecutionItems = activeExecutionItems;
+                  const countryCounts = executionStatus?.page?.nextCursorByStage?.pendingPrice ? executionStatus.countryCounts : null;
+                  const missingCount = countryCounts?.missing ?? countryItems.filter(i => i.countryReview === "missing").length;
+                  const mismatchCount = countryCounts?.mismatch ?? countryItems.filter(i => i.countryReview === "mismatch").length;
                   const pendingPricePendingTotal =
-                    executionStatus?.totalByStage?.pendingPricePending ?? pendingReviewItems.length;
+                    Math.max(0, (executionStatus?.totalByStage?.pendingPricePending ?? currentItems.filter(i => i.stage === "quote_submitted" && !i.budgetReview?.overBudget).length)
+                      - (countryCounts?.pending ?? countryItems.filter(i => i.stage === "quote_submitted" && !i.budgetReview?.overBudget).length));
                   const pendingPriceRejectedTotal =
                     executionStatus?.totalByStage?.pendingPriceRejected ?? rejectedItems.length;
                   const pendingPriceSubTabs = [
                     { key: "pending", label: "待审核", count: pendingPricePendingTotal },
-                    { key: "overBudget", label: "超预算", count: executionStatus?.totalByStage?.pendingPriceOverBudget ?? overBudgetItems.length },
+                    { key: "country", label: "国家不符合", count: missingCount + mismatchCount },
+                    { key: "overBudget", label: "超预算", count: Math.max(0, (executionStatus?.totalByStage?.pendingPriceOverBudget ?? currentItems.filter(i => i.budgetReview?.overBudget).length) - (countryCounts?.overBudget ?? countryItems.filter(i => i.stage === "quote_submitted" && i.budgetReview?.overBudget).length)) },
                     ...(pendingPriceRejectedTotal > 0
                       ? [{ key: "rejected", label: "已拒绝", count: pendingPriceRejectedTotal }]
                       : []),
@@ -10984,6 +11002,12 @@ export default function HomePage() {
                                   </>
                                 ) : currentStage.key === "pendingPrice" ? (
                                   <>
+                                    {activePendingPriceSubTab === "country" && (
+                                      <ExecutionProgressSubTabs activeKey={countryTab} onChange={setCountryTab} tabs={[
+                                        { key: "missing", label: "待补充国家信息", count: missingCount },
+                                        { key: "mismatch", label: "国家不匹配", count: mismatchCount }
+                                      ]} />
+                                    )}
                                     {activePendingPriceSubTab !== "rejected" ? (
                                       activeExecutionItems.length === 0 ? (
                                         <div style={{ fontSize: 12, color: "#9CA3AF", paddingLeft: 2 }}>
