@@ -287,13 +287,13 @@ test("returns the exact current product registration email for recharge", async 
   assert.deepEqual(requestedEmailTopics("@creator 查其他 Campaign 的产品注册邮箱"), []);
 });
 
-test("formats a creator's special request with one reply and one next step", () => {
+test("never substitutes a raw email for a missing special request summary", () => {
   assert.equal(formatSpecialRequestReply({
     creator: "@alice", repliedAt: at, creatorMessage: "我可以改到周五发布。",
     note: "重复摘要", status: "pending_brand",
-  }), "红人 @alice 回复：我可以改到周五发布。\n\n建议下一步：确认是否接受红人的方案，或告诉我需要继续协商哪一点。");
+  }), "红人 @alice 已回复，摘要暂不可用。请查看沟通记录。");
   assert.equal(formatSpecialRequestReply({ creatorMessage: "可以。", status: "resolved" }),
-    "红人回复：可以。");
+    "红人已回复，摘要暂不可用。请查看沟通记录。");
 });
 
 test("returns BIN wording directly and validates exact code and private content", async () => {
@@ -392,14 +392,14 @@ test("uses advertiser language samples and preserves only source links", async (
     creator: "@es", samples, status: "resolved", creatorMessage: `Annem için de olabilir mi? [${url}](${url})`,
   }, async (messages) => {
     calls++;
-    assert.deepEqual(JSON.parse(messages[0].content).question, samples);
+    assert.deepEqual(JSON.parse(messages[0].content).question, ["English"]);
     return `asks about [her mother's channel](${calls === 1 ? url + "extra" : url}).`;
   });
   assert.equal(calls, 2);
   assert.equal(result, `@es asks about [her mother's channel](${url}).`);
 });
 
-test("silently retries once and falls back to the reply with the original delivery action", async () => {
+test("retries once and never publishes unverified prices or the raw reply", async () => {
   let calls = 0;
   const result = await generateSpecialRequestReply({
     creator: "@alice", creatorMessage: "Shorts: 90 USD", note: "内部摘要", clarificationType: "delivery_requirement",
@@ -408,7 +408,7 @@ test("silently retries once and falls back to the reply with the original delive
     return "报价 900 美元。";
   });
   assert.equal(calls, 2);
-  assert.equal(result, "红人 @alice 回复：Shorts: 90 USD\n\n建议下一步：确认需要哪一档交付。");
+  assert.equal(result, "红人 @alice 已回复，摘要暂不可用。请查看沟通记录。");
 });
 
 test("rejects verbatim output and adds no action for resolved requests", async () => {
@@ -418,4 +418,76 @@ test("rejects verbatim output and adds no action for resolved requests", async (
   }, async () => ++calls === 1 ? "Friday works." : "确认周五可以发布。");
   assert.equal(result, "红人 @alice 确认周五可以发布。");
   assert.equal(calls, 2);
+});
+
+test("special requests disable reasoning and retry truncated output with a larger budget", async () => {
+  const budgets = [];
+  const result = await generateSpecialRequestReply({
+    creator: "[EXEC:@supmel1x]", samples: ["确认合作条款", "OK"], creatorMessage: "How many videos? What usage rights and delivery timeline?",
+    clarificationType: "delivery_requirement",
+  }, async (_, prompt, options) => {
+    assert.match(prompt, /必须用中文/);
+    assert.equal(options.reasoningEnabled, false);
+    assert.equal(options.enableThinking, false);
+    assert.equal(options.returnFullResponse, true);
+    budgets.push(options.maxTokens);
+    return budgets.length === 1 ? { content: "红人拒绝", finishReason: "length" }
+      : { content: "报价前需确认视频数量、授权范围和交付时间。", finishReason: "stop" };
+  });
+  assert.ok(budgets[1] > budgets[0]);
+  assert.match(result, /视频数量、授权范围和交付时间/);
+  assert.doesNotMatch(result, /拒绝|How many/);
+});
+
+test("rejects English paraphrases in Chinese chats and localizes English actions", async () => {
+  const creatorMessage = "Can you clarify the rights?";
+  let n = 0;
+  const zh = await generateSpecialRequestReply({ creatorMessage, samples: ["问问授权范围"] },
+    async () => ++n === 1 ? "Wants clarification on rights." : "需要确认授权范围。");
+  assert.equal(n, 2);
+  assert.match(zh, /需要确认授权范围/);
+  const en = await generateSpecialRequestReply({ creatorMessage, samples: ["What are the terms?"] },
+    async () => "Requests clarification of usage rights.");
+  assert.match(en, /Next step/);
+  assert.doesNotMatch(en, /建议下一步/);
+});
+
+test("does not leak advertiser prices and accepts equivalent thousands formatting", async () => {
+  const result = await generateSpecialRequestReply({
+    samples: ["能否谈到 900 美元？"], creatorMessage: "My fee is $1,500.", status: "resolved"
+  }, async messages => {
+    assert.doesNotMatch(messages[0].content, /900/);
+    return "报价 1500 美元。";
+  });
+  assert.equal(result, "报价 1500 美元。");
+});
+
+test("production transport explicitly disables both reasoning switches", async t => {
+  const old = globalThis.fetch;
+  const env = ["DEEPSEEK_MODEL", "DEEPSEEK_API_KEY"].map(key => [key, process.env[key]]);
+  t.after(() => {
+    globalThis.fetch = old;
+    for (const [k, v] of env) if (v == null) delete process.env[k]; else process.env[k] = v;
+  });
+  process.env.DEEPSEEK_API_KEY = "test";
+  process.env.DEEPSEEK_MODEL = "deepseek-v4.1-flash";
+  let request;
+  globalThis.fetch = async (_, opts) => {
+    request = JSON.parse(opts.body);
+    return { ok:true, json:async () => ({choices:[{finish_reason:"stop",message:{content:"需要确认交付时间。"}}]}) };
+  };
+  const reply = await generateSpecialRequestReply({creatorMessage:"When is delivery?", status:"resolved"});
+  assert.equal(reply,"需要确认交付时间。");
+  assert.equal(request.reasoning.enabled,false);
+  assert.equal(request.thinking.type,"disabled");
+  assert.ok(request.max_tokens > 420);
+});
+
+test("translated dates and durations do not authorize unrelated new prices", async () => {
+  const input = { creatorMessage: "January 5, delivery in two weeks. Price $1,500.", status: "resolved" };
+  let n = 0;
+  const text = await generateSpecialRequestReply(input, async () => ++n === 1
+    ? "1月5日，2周内交付，报价2美元。" : "1月5日，2周内交付，报价1500美元。");
+  assert.equal(n, 2);
+  assert.equal(text, "1月5日，2周内交付，报价1500美元。");
 });
