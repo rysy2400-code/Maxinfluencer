@@ -35,6 +35,7 @@ if (process.argv.includes("--mysql")) {
   try {
     await setup(schema("migrations/add-creator-referrals.sql"));
     await setup(schema("tiktok-advertiser-schema.sql"));
+    await setup(schema("migrations/referral-contact-v2.sql"));
     await setup(
       schema("billing-schema.sql").split(
         "CREATE TABLE IF NOT EXISTS tiktok_advertiser_billing_profile",
@@ -143,7 +144,7 @@ if (process.argv.includes("--mysql")) {
       (await db("SELECT username FROM tiktok_advertiser_user"))[0].username,
       brand,
     );
-    assert.equal((await db("SELECT * FROM bin_referral_owner")).length, 1);
+    assert.equal((await db("SELECT * FROM bin_referral_contact WHERE advertiser_user_id IS NOT NULL")).length, 1);
     const alias = {
       ...intro,
       id: 200,

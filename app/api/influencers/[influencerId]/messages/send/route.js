@@ -59,14 +59,25 @@ export async function POST(req, { params }) {
       );
     }
 
+    let referralPdf;
     if (draftEventId) {
       const [draft] = await queryTikTok(
-        `SELECT JSON_UNQUOTE(JSON_EXTRACT(payload, '$.businessProfileMailStep')) AS step,
+        `SELECT source_event_id, JSON_UNQUOTE(JSON_EXTRACT(payload, '$.referralPdf')) AS pdf,
+                JSON_UNQUOTE(JSON_EXTRACT(payload, '$.businessProfileMailStep')) AS step,
                 JSON_UNQUOTE(JSON_EXTRACT(payload, '$.status')) AS status
            FROM tiktok_influencer_conversation_messages
           WHERE id = ? AND influencer_id = ? AND event_type = 'draft_outbound'`,
         [draftEventId, influencerId]
       );
+      if (draft?.pdf && draft.pdf !== "null") {
+        const [row] = await queryTikTok(
+          "SELECT number,pdf,event_id FROM bin_referral_agreement WHERE creator_id=? AND email=? AND event_id=? AND status='draft'",
+          [influencerId,influencer.influencerEmail,draft.source_event_id]);
+        if (!row || draft.pdf !== row.number + ".pdf" || draft.status !== "drafted") {
+          return NextResponse.json({success:false,error:"推荐协议或收件人已变更，请核对"}, {status:409});
+        }
+        referralPdf = row;
+      }
       if (draft?.step === "mailbox_invite") {
         const [sent] = await queryTikTok(
           `SELECT id FROM tiktok_influencer_conversation_messages
@@ -123,6 +134,10 @@ export async function POST(req, { params }) {
     const dedupeKeys = [];
     const attachmentMetas = [];
     const nodemailerAttachments = [];
+    if (referralPdf) {
+      delete headers.Cc;
+      nodemailerAttachments.push({filename:referralPdf.number+".pdf",contentType:"application/pdf",content:referralPdf.pdf});
+    }
 
     for (let idx = 0; idx < files.length; idx++) {
       const f = files[idx];
@@ -233,6 +248,10 @@ export async function POST(req, { params }) {
         ? buildTraceIdFromInboundMessageId(ctx.parentMessageId)
         : buildTraceIdFromSourceKey(`human_send:${clientMessageId}`);
 
+    if (referralPdf) {
+      const claim = await queryTikTok("UPDATE bin_referral_agreement SET status='sending' WHERE event_id=? AND status='draft'",[referralPdf.event_id]);
+      if (!claim.affectedRows) return NextResponse.json({success:false,error:"推荐协议已处理"}, {status:409});
+    }
     let result = null;
     let sendErr = null;
     try {
@@ -321,6 +340,8 @@ export async function POST(req, { params }) {
       }
     }
 
+    if (referralPdf) await queryTikTok("UPDATE bin_referral_agreement SET status=? WHERE event_id=?",
+      [sendErr ? "uncertain" : "sent", referralPdf.event_id]);
     if (!sendErr && draftEventId) {
       await markDraftOutboundSent({
         draftEventId,

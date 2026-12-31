@@ -41,6 +41,14 @@ const opt = {event:{body_text:"My standard rate is $200 per reel."},email:{body:
 assert.equal((await reply(offer, [], opt))[0].body, full);
 assert.equal((await reply(offer, stages, opt))[0].body, opt.email.fallbackBody);
 assert.equal((await reply(offer, [], {...opt, email:{...opt.email,body:full.replace("5%", "15%")}}))[0].body, opt.email.fallbackBody);
+const join = {referralAgreement:"join",referralEvidence:"I want to join the referral program"};
+const intent = {body_text:join.referralEvidence};
+assert.equal((await reply(guide,[sent(offer)],{email:join,event:intent})).length,1);
+assert.equal((await reply(guide,[sent(offer)],{email:join,event:{body_text:"Please clarify the terms."}})).length,0);
+assert.equal((await reply(guide,[sent(offer)],{email:join,event:{...intent,raw_headers:"To: brand@example.org\r\nCc: bin@binfluencer.xyz"}})).length,0);
+assert.equal((await reply(guide,[sent(offer)],{email:{...join,to:"other@example.org"},event:intent})).length,0);
+assert.match(guidance,/同一负责人只认首次有效引荐/);
+assert.match(guidance,/可不签字回传/);
 process.env.BIN_REFERRALS_ENABLED = "0";
 assert.deepEqual(await reply(guide, stages), []);
 console.log("Creator guidance checks passed");

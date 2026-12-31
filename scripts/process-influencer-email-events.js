@@ -1,3 +1,4 @@
+import { agreementProfile, agreementIntent, issueAgreement } from "../lib/referrals/agreement.js";
 import { handleReferral } from "../lib/referrals/mail.js";
 import { flush as flushReferrals } from "../lib/referrals/outbox.js";
 import { currentReferralPrompt, creatorReferralContext } from "../lib/referrals/creator-guidance.js";
@@ -627,6 +628,7 @@ async function sendOrDraftReplyEmail({
   traceId,
   inboundMessageId = null,
   businessProfileMailStep = null,
+  agreement = null,
 }) {
   const fromEmail =
     fromAccount.email ||
@@ -651,6 +653,7 @@ async function sendOrDraftReplyEmail({
       traceId,
       payload: {
         businessProfileMailStep,
+        referralPdf: agreement?.filename || null,
         email: {
           to: toEmail,
           subject,
@@ -674,6 +677,7 @@ async function sendOrDraftReplyEmail({
       to: toEmail,
       subject,
       text: bodyText,
+      attachments: agreement ? [agreement] : null,
       headers,
     });
   } catch (err) {
@@ -741,7 +745,23 @@ async function handleOutboundEmails(decision, event, executions) {
       headers["References"] = ctx.references;
     }
 
+    let agreement = null;
+    if (email.referralAgreement) {
+      const profile = agreementProfile(influencerRow, event.from_email);
+      if (!profile || String(influencerId) !== String(event.influencer_id) ||
+          profile.email !== String(to).trim().toLowerCase()) continue;
+      if (email.referralAgreement === "accept") {
+        const accepted = await queryTikTok(
+          "UPDATE bin_referral_agreement SET confirmed_at=NOW() WHERE creator_id=? AND email=? AND status='sent' AND confirmed_at IS NULL",
+          [influencerId, profile.email]);
+        if (!accepted.affectedRows) continue;
+      } else {
+        agreement = await issueAgreement(queryTikTok, influencerId, profile, event.id, email.referralAgreement === "request");
+        if (!agreement) continue;
+      }
+    }
     const delivery = await sendOrDraftReplyEmail({
+      agreement,
       influencerId,
       campaignId,
       fromAccount,
@@ -754,6 +774,9 @@ async function handleOutboundEmails(decision, event, executions) {
       inboundMessageId,
       businessProfileMailStep: email.businessProfileMailStep || null,
     });
+    if (agreement) await queryTikTok(
+      "UPDATE bin_referral_agreement SET status=? WHERE creator_id=? AND event_id=?",
+      [delivery.drafted ? "draft" : delivery.sendErr ? "uncertain" : "sent", influencerId, event.id]);
     if (delivery.drafted) continue;
     const { result, sendErr, fromEmail } = delivery;
 
@@ -781,6 +804,7 @@ async function handleOutboundEmails(decision, event, executions) {
         traceId,
         payload: {
           kind: "email_outbound",
+          referralPdf: agreement?.filename || null,
           businessProfileMailStep: email.businessProfileMailStep || null,
           status: sendErr ? "failed" : "succeeded",
           error: sendErr ? { message: sendErr?.message || String(sendErr) } : null,
@@ -1506,6 +1530,9 @@ export async function applyBusinessProfileMailStep({ decision, event, influencer
   decision.outboundEmails = decision.outboundEmails.flatMap((email) => {
     if (!email) return [];
     const step = email.businessProfileMailStep;
+    if (email.referralAgreement === "null") email.referralAgreement = null;
+    if (email.referralAgreement && (!canGuide || referral.audience !== "bin_only" ||
+        step !== "referral_instructions" || !agreementIntent(email, event))) return [];
     if (!step) return [email];
     const to = String(email.to || event.from_email || "").trim().toLowerCase();
     const followUp = step === "referral_instructions" || step === "referral_first_try";
@@ -1521,6 +1548,7 @@ export async function applyBusinessProfileMailStep({ decision, event, influencer
     if (Object.hasOwn(allowed, step) && allowed[step] && validOffer && body.trim()) {
       return [email];
     }
+    if (email.referralAgreement) return [];
     const fallback = typeof email.fallbackBody === "string" ? email.fallbackBody.trim() : "";
     return fallback ? [{ ...email, body: fallback, businessProfileMailStep: null }] : [];
   });
@@ -1688,6 +1716,17 @@ async function processEvent(event) {
               EXISTS(SELECT 1 FROM bin_referral_thread WHERE creator_id=? AND origin='cc') AS introduced`,
       [canonicalEventInfluencerId, canonicalEventInfluencerId]
     );
+    const [agreement] = await queryTikTok(
+      "SELECT status,confirmed_at FROM bin_referral_agreement WHERE creator_id=? AND email=?",
+      [canonicalEventInfluencerId, event.from_email]);
+    referral.agreementStatus = agreement?.confirmed_at ? "accepted" : agreement?.status || "none";
+    referral.canAttach = !!agreementProfile(influencerRow, event.from_email) && referral.audience === "bin_only";
+    if (referral.canAttach) {
+      referral.rewards = await queryTikTok(
+        `SELECT currency, fee AS eligibleFees, reward, status, execution_id AS reference
+         FROM bin_referral_reward WHERE creator_id=? AND status IN ('approved','paid','reversed')
+         ORDER BY updated_at DESC LIMIT 10`, [canonicalEventInfluencerId]);
+    }
     referral.alias = history.aliasEmail || null;
     referral.alreadyIntroduced = Boolean(Number(history.introduced));
   }
@@ -1894,6 +1933,8 @@ ${influencerAgentBasePrompt}
         "to": "influencer@example.com",    // 可选，默认发给当前邮件的 from
         "subject": "Re: xxx",              // 可选，如不确定可以留空，由系统统一使用线程标题
         "body": "完整邮件正文（使用 outboundLanguage 指定的语言）",
+        "referralAgreement": "join|request|accept|null", // 仅与 referral_instructions 同用，非合同场景必须输出 JSON null
+        "referralEvidence": null, // 合同动作必须摘录本人当次明确表达
         "businessProfileMailStep": "profile_questions|referral_offer|referral_instructions|referral_first_try|null",
         "fallbackBody": "带以上步骤时，另给完整普通业务回信作兜底，省去对应步骤；无需普通回复则填 null",
         "inReplyTo": "原邮件的 Message-ID（可选，如果不填则默认回复当前这封邮件）",
