@@ -86,7 +86,9 @@ export async function POST(req) {
       const round = await appendCampaignEmailRound(sessionId, turnId, last.content, result.reply);
       return { ...result, reply: round.assistantMessage.content, ...round };
     };
-    const replay = saved && { reply: saved.assistantMessage.content, ...saved };
+    const replay = saved ? { reply: saved.assistantMessage.content, ...saved } :
+      process.env.BIN_EMAIL_ORDERS_ENABLED === "1" && sessionId ?
+      await (await import("../../../lib/referrals/orders.js")).orderChat(sessionId, auth.advertiserUserId, turnId, last) : null;
 
     // 如果启用流式传输，使用 SSE
     if (stream) {

@@ -9983,6 +9983,9 @@ export default function HomePage() {
                             />
                           ))}
                         {showTextBubble && renderMessageContent(m.content)}
+                        {Array.isArray(m.emailFiles) && m.emailFiles.map(f => (
+                          <a key={f.id} style={{display:"block",marginTop:8,color:"#175BCD"}} href={`/api/sessions/${encodeURIComponent(currentSessionId)}/email-files/${encodeURIComponent(f.id)}`}>{f.name}</a>
+                        ))}
                       </div>
                     )}
                     {/* 思考过程展示 - 精简版（类似 Manus / Cursor） */}

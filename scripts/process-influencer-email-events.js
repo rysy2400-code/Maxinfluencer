@@ -2320,6 +2320,10 @@ async function main() {
     if (Date.now() >= reclaimAt) {
       await reclaimStaleProcessingEvents(Number(process.env.PROCESS_EMAIL_EVENTS_RECLAIM_MINUTES || 15) || 15);
       reclaimAt = Date.now() + 60_000;
+      if (process.env.BIN_EMAIL_ORDERS_ENABLED==="1" && !DRY_RUN) {
+        const {pollOrders}=await import("../lib/referrals/orders.js");
+        await pollOrders().catch(e=>console.error("Order poll",e.message));
+      }
       await flushReferrals().catch(e=>console.error("Referral outbox",e.message));
     }
     if (active.size < MAX_PARALLEL_EMAIL_GROUPS) {

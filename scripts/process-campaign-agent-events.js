@@ -898,6 +898,20 @@ async function applyCreatorRepliedSpecialRequest(eventRow, payload) {
     );
   }
 
+  // Email orders publish sanitized feedback through the order outbox only.
+  // A prepayment negotiation cannot issue a creator contract amendment.
+  const [orderCampaign] = await queryTikTok(
+    "SELECT campaign_info FROM tiktok_campaign WHERE id=? LIMIT 1", [campaignId]
+  );
+  if (orderCampaign?.campaign_info?.emailOrder) {
+    const [paid] = await queryTikTok(
+      `SELECT id FROM tiktok_campaign_execution WHERE campaign_id=? AND ${SQL_EXECUTION_CREATOR_MATCH}
+       AND JSON_EXTRACT(last_event,'$.quoteApprovedAt') IS NOT NULL LIMIT 1`,
+      [campaignId, ...paramsExecutionCreatorMatch(influencerId)]
+    );
+    if (!paid) return;
+  }
+
   const summary = {
     type: "special_request_resolved",
     specialRequestId,

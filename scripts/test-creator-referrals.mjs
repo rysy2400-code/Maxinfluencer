@@ -35,6 +35,7 @@ if (process.argv.includes("--mysql")) {
   try {
     await setup(schema("migrations/add-creator-referrals.sql"));
     await setup(schema("tiktok-advertiser-schema.sql"));
+    if(process.env.BIN_EMAIL_ORDERS_ENABLED==="1")await setup(schema("migrations/email-orders.sql"));
     await setup(schema("migrations/referral-contact-v2.sql"));
     await setup(
       schema("billing-schema.sql").split(
@@ -127,7 +128,7 @@ if (process.argv.includes("--mysql")) {
     await reply("Example LLC");
     const old = sent.at(-1).messageId;
     assert.match(sent.at(-1).text, /Confirm publish/);
-    assert.match(sent.at(-1).text, /10% platform fee/);
+    assert.match(sent.at(-1).text, process.env.BIN_EMAIL_ORDERS_ENABLED==="1"?/All prices include/:/10% platform fee/);
     assert.equal(sent.at(-1).cc, undefined);
     await reply("change budget to 5000");
     const latest = sent.at(-1).messageId;
